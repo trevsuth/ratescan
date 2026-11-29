@@ -1,10 +1,12 @@
 [project]
 name = "ratescan"
 version = "0.1.0"
-description = "Add your description here"
+description = "Extract structured utility rate schedules from PDF tariffs"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "fastapi",
+    "uvicorn",
     "httpx>=0.28.1",
     "loguru>=0.7.3",
     "pydantic>=2.12.5",

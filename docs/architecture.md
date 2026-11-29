@@ -14,9 +14,16 @@ This document describes the **current architectural design** and the reasoning b
 
 ---
 
-## High-Level Architecture
+## Current Service Foundation
 
-RateScan is composed of **five logical components**, each running in its own container:
+Compose can start the API and MongoDB with `docker compose up --build -d api`.
+The API owns the HTTP contract and exposes liveness, MongoDB readiness, and a
+versioned read endpoint for document metadata. The POC writes the document records.
+Ollama and NATS are available in Compose. Extraction remains a CLI workflow.
+
+## Target Architecture
+
+The target design has six logical components:
 
 - **Frontend** — User interface for uploading PDFs, monitoring jobs, and reviewing extracted rate schedules and citations.
 - **API** — Orchestrates ingestion, persistence, job submission, and querying of results.
@@ -71,7 +78,7 @@ ratescan/
 ├── poc/            # Single-script proof of concept
 ├── contracts/      # Versioned JSON schemas (job + artifact contracts)
 ├── docs/           # Architecture & design docs
-├── documents/      # Local PDF inputs (development only)
+├── data/documents/ # Local PDF inputs (development only)
 ├── docker-compose.yaml
 └── justfile
 ```

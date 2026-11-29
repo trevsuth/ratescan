@@ -4,7 +4,7 @@ RateScan extracts **structured utility rate schedules** from **text-based PDF ta
 
 ## Status
 
-This repo is early-stage. The current working implementation is the **POC pipeline** in `poc/poc_extract.py`. The API/worker/frontend services described in `docs/architecture.md` are planned but not yet implemented in this repository.
+The FastAPI service exposes liveness, MongoDB readiness, and document metadata written by the extraction POC. The worker, job flow, and frontend are planned in [the architecture overview](docs/architecture.md).
 
 ## What’s Here
 
@@ -61,9 +61,26 @@ This writes documents to MongoDB and logs extraction details to stdout.
 
 Run `just` with no args to see the full recipe list.
 
-## Notes on Docker Compose
+## Local API
 
-`docker-compose.yaml` currently references `./backend` and `./frontend`, but those directories are not present yet in this repository. The Compose file reflects the intended architecture and will become valid once those services exist.
+```bash
+docker compose up --build -d api
+just check-api
+```
+
+Open [Swagger UI](http://localhost:8000/docs) and
+[the OpenAPI schema](http://localhost:8000/openapi.json).
+
+| Route | Behavior |
+| --- | --- |
+| `GET /healthz` | Reports API liveness regardless of MongoDB availability. |
+| `GET /readyz` | Pings MongoDB and returns HTTP 503 if the ping fails. |
+| `GET /v1/documents/{doc_id}` | Returns the document ID and ingestion timestamp. Returns HTTP 404 for an unknown ID. |
+
+To look up the sample document after running the POC, use the ID logged by the
+script, including its `sha256:` prefix. To run the API on the host against a
+running MongoDB instance, use `uv run --locked uvicorn api.main:app`. Set
+`MONGO_URI` to override the default `mongodb://localhost:27017/ratescan`.
 
 ## Documentation
 

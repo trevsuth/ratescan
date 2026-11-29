@@ -6,8 +6,8 @@
 #
 # Assumptions:
 # - Docker Compose v2: `docker compose ...`
-# - docker-compose.yml is in repo root
-# - Services: mongo, nats, ollama, api, worker, frontend
+# - docker-compose.yaml is in repo root
+# - Services: mongo, nats, ollama, api
 
 set dotenv-load := true
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
@@ -82,17 +82,13 @@ logs:
 logs-service service:
   {{compose}} logs -f --tail=200 {{service}}
 
-# Print a log snapshot for a specific service (no follow): `just logs-once worker`
+# Print a log snapshot for a specific service (no follow): `just logs-once api`
 logs-once service:
   {{compose}} logs --tail=400 {{service}}
 
 # Tail API logs
 logs-api:
   {{compose}} logs -f --tail=200 api
-
-# Tail worker logs
-logs-worker:
-  {{compose}} logs -f --tail=200 worker
 
 # Tail NATS logs
 logs-nats:
@@ -105,10 +101,6 @@ logs-mongo:
 # Tail Ollama logs
 logs-ollama:
   {{compose}} logs -f --tail=200 ollama
-
-# Tail frontend logs
-logs-frontend:
-  {{compose}} logs -f --tail=200 frontend
 
 # -------------------------
 # Connectivity checks
@@ -150,10 +142,11 @@ check-ollama:
   @curl -fsS "{{OLLAMA_BASE}}/api/tags" >/dev/null
   @echo "Ollama OK"
 
-# Verify API responds (expects GET /healthz)
+# Verify API liveness and MongoDB readiness
 check-api:
   @echo "==> Checking API..."
   @curl -fsS "{{API_BASE}}/healthz" >/dev/null
+  @curl -fsS "{{API_BASE}}/readyz" >/dev/null
   @echo "API OK"
 
 # -------------------------
@@ -341,15 +334,7 @@ mongo-dbs:
 
 # Shell into API container
 sh-api:
-  {{compose}} exec api bash
-
-# Shell into worker container
-sh-worker:
-  {{compose}} exec worker bash
-
-# Shell into frontend container
-sh-frontend:
-  {{compose}} exec frontend sh
+  {{compose}} exec api sh
 
 # Shell into ollama container
 sh-ollama:
@@ -359,15 +344,15 @@ sh-ollama:
 sh-nats:
   {{compose}} exec nats sh
 
-# Restart an individual service (usage: just restart-service worker)
+# Restart an individual service (usage: just restart-service api)
 restart-service service:
   {{compose}} restart {{service}}
 
-# Stop an individual service (usage: just stop-service worker)
+# Stop an individual service (usage: just stop-service api)
 stop-service service:
   {{compose}} stop {{service}}
 
-# Start an individual service (usage: just start-service worker)
+# Start an individual service (usage: just start-service api)
 start-service service:
   {{compose}} start {{service}}
 

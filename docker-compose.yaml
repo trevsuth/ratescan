@@ -29,42 +29,16 @@ services:
       - nats_data:/data
 
   api:
-    build: ./backend
+    build:
+      context: .
+      dockerfile: api/Dockerfile
     container_name: ratescan-api
     environment:
-      - MONGO_URI=mongodb://mongo:27017/ratescan
-      - NATS_URL=nats://nats:4222
-      - OLLAMA_URL=http://ollama:11434
+      MONGO_URI: mongodb://mongo:27017/ratescan
     depends_on:
       - mongo
-      - nats
-      - ollama
     ports:
-      - "8000:8000"
-
-  worker:
-    build: ./backend
-    container_name: ratescan-worker
-    command: ["python", "-m", "app.worker.main"]
-    environment:
-      - MONGO_URI=mongodb://mongo:27017/ratescan
-      - NATS_URL=nats://nats:4222
-      - OLLAMA_URL=http://ollama:11434
-      - WORKER_ID=worker-1
-    depends_on:
-      - mongo
-      - nats
-      - ollama
-
-  frontend:
-    build: ./frontend
-    container_name: ratescan-frontend
-    environment:
-      - NEXT_PUBLIC_API_BASE=http://localhost:8000
-    depends_on:
-      - api
-    ports:
-      - "3000:3000"
+      - "127.0.0.1:8000:8000"
 
 volumes:
   mongo_data:
