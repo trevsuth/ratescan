@@ -479,6 +479,22 @@ def source_row_issues(schedule, pages, start, end):
             issues.append(
                 f"Missing or mismatched source row for {source.type} {label} ({source.value:g})."
             )
+    expected_phase_amounts = {
+        charge.value: charge.applicability.phase
+        for charge in expected.charges
+        if charge.applicability.phase is not None
+        and sum(item.value == charge.value for item in expected.charges) == 1
+    }
+    for charge in schedule.charges:
+        phase = expected_phase_amounts.get(charge.value)
+        if (
+            charge.type == "customer"
+            and phase
+            and charge.applicability.phase not in {None, phase}
+        ):
+            issues.append(
+                f"Source row for customer charge {charge.value:g} specifies {phase}-phase service."
+            )
     for period in expected.periods:
         actual = next(
             (

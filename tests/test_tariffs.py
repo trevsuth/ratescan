@@ -193,8 +193,10 @@ class TariffTests(TestCase):
         )
         preserve_phase_charges(schedule, self.pages, 18, 19)
         preserve_base_peak_periods(schedule, self.pages, 18, 19)
+        schedule.charges[0].applicability.phase = 3
         schedule.charges.pop(1)
         schedule.periods[-1].windows.pop()
         issues = validate_schedule(schedule.model_dump(), self.pages, 18, 19)["issues"]
         self.assertTrue(any("3-phase" in issue for issue in issues))
+        self.assertTrue(any("specifies 1-phase" in issue for issue in issues))
         self.assertTrue(any("18:00–22:00" in issue for issue in issues))
