@@ -125,3 +125,50 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertEqual([item["value"] for item in schedule["charges"]], [0.12, 1])
         self.assertEqual(schedule["validation"]["status"], "passed")
         self.assertEqual(workbench.extract.await_count, 2)
+
+    async def test_extraction_passes_model_and_validates_structured_output(self):
+        import json
+
+        def generate(request):
+            body = json.loads(request.content)
+            self.assertEqual(request.url.path, "/api/generate")
+            self.assertEqual(body["model"], "fixture")
+            self.assertIn("schedule RS", body["prompt"])
+            self.assertIn("--- PAGE 2 ---", body["prompt"])
+            return httpx.Response(
+                200,
+                json={
+                    "response": json.dumps(
+                        {
+                            "schedules": [
+                                {
+                                    "schedule_name": "Residential",
+                                    "eligibility": {"summary": ""},
+                                    "charges": [],
+                                    "citations": [],
+                                }
+                            ]
+                        }
+                    ),
+                },
+            )
+
+        async with httpx.AsyncClient(
+            base_url="http://ollama", transport=httpx.MockTransport(generate)
+        ) as client:
+            schedules = await Workbench(None, client).extract(
+                ["cover", "Customer charge"], 1, 1, code="RS", model="fixture"
+            )
+        self.assertEqual(schedules[0]["schedule_name"], "Residential")
+
+    async def test_download_failure_is_reported(self):
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(200, text='{"error":"unavailable"}\n')
+        )
+        async with httpx.AsyncClient(
+            base_url="http://ollama", transport=transport
+        ) as client:
+            workbench = Workbench(None, client)
+            with self.assertLogs("api.workbench", level="ERROR"):
+                await workbench.pull_model()
+        self.assertEqual(workbench.pull_state["status"], "failed")

@@ -243,3 +243,121 @@ it('jumps to a numbered PDF page and rejects out-of-range pages', async () => {
   fireEvent.click(jump);
   expect(screen.getByTitle('Source PDF at page 4').getAttribute('src')).toBe('/api/v1/scans/sample/pdf#page=4');
 });
+
+it('uploads a PDF after selecting the validation option and blocks oversized input', async () => {
+  const scan = makeScan();
+  const fetch = vi.fn(async (url, options) => {
+    if (url === '/api/v1/model') return Response.json({ model: 'fixture', status: 'ready' });
+    if (url === '/api/v1/scans') return Response.json([]);
+    if (url.startsWith('/api/v1/scans?')) {
+      expect(url).toContain('validate=false');
+      expect(options.body.name).toBe('rates.pdf');
+      return Response.json({ scan_id: 'sample' });
+    }
+    return Response.json(scan);
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<App />);
+  await screen.findByText('Ready');
+  const input = screen.getByLabelText('Choose a rate book PDF');
+  const oversized = new File(['large'], 'large.pdf');
+  Object.defineProperty(oversized, 'size', { value: 31 * 1024 * 1024 });
+  fireEvent.change(input, { target: { files: [oversized] } });
+  expect(screen.getByRole('alert').textContent).toMatch(/30 MB/);
+  expect(screen.getByRole('button', { name: 'Run scan' }).disabled).toBe(true);
+
+  fireEvent.change(input, { target: { files: [new File(['%PDF-'], 'rates.pdf')] } });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Validate extraction' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Run scan' }));
+  expect(await screen.findByRole('heading', { name: 'General Service' })).toBeTruthy();
+});
+
+it.each([
+  [{ model: 'fixture', status: 'pulling', total: 100, completed: 60 }, 'Downloading model layer · 60%'],
+  [{ model: 'fixture', status: 'pulling', message: 'Resolving manifest' }, 'Resolving manifest'],
+  [{ detail: 'Ollama is offline' }, 'Ollama is offline'],
+])('shows the outcome of requesting the extraction model (%s)', async (response, message) => {
+  vi.stubGlobal('fetch', vi.fn(async url => {
+    if (url === '/api/v1/model') return Response.json({ model: 'fixture', status: 'missing', message: 'Install this model' });
+    if (url === '/api/v1/model/pull') return Response.json(response, { status: response.detail ? 503 : 202 });
+    return Response.json([]);
+  }));
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Download model' }));
+  expect(await screen.findByText(message)).toBeTruthy();
+});
+
+it('navigates source evidence, reviews a TOU schedule, and retries a range', async () => {
+  const scan = makeScan();
+  const schedule = scan.results[0].schedules[0];
+  scan.source_id = 'sample';
+  scan.page_count = 8;
+  scan.document_map = [
+    { kind: 'non_schedule', page_start: 1, page_end: 1 },
+    { kind: 'schedule', page_start: 2, page_end: 4, code: 'GS', index_start: true },
+    { kind: 'unresolved', page_start: 5, page_end: 8, headings: ['GS', 'RS'], boundary_note: 'Ambiguous' },
+  ];
+  scan.coverage_validation = { issues: ['Pages 5–8 unresolved'] };
+  scan.revision_history = [{ ...schedule, revision_id: 'past' }];
+  schedule.schedule_code = 'GS';
+  schedule.service_phase = 1;
+  schedule.customer_class = 'Commercial';
+  schedule.effective_date = '2026-01-01';
+  schedule.eligibility = {
+    summary: 'Local service', exclusions: 'Wholesale', rules: { demand_kw_max: 10, metering: null },
+  };
+  schedule.charges[0].tiers = [{ bounds_kw: [1, null] }];
+  schedule.validation = { status: 'issues', issues: ['Check amount'] };
+  schedule.citations = [{ page: 4, field: 'charges[0].value', snippet: 'Demand is $2' }];
+  schedule.periods = [{
+    name: 'Peak',
+    windows: [
+      { season: 'Summer', season_start: '04-01', season_end: '10-31', source: { page: 3 }, days: ['Mon'], start: '13:00', end: '17:00', timezone: 'EST', holiday_rule: 'Weekday holiday' },
+      { season: 'Winter', months: [11, 12, 1, 2, 3] },
+    ],
+  }];
+  scan.results.push({
+    page_start: 5, page_end: 8, error: 'Unreadable table',
+    schedules: [{ ...schedule, revision_id: 'residential', schedule_name: 'Residential' }],
+  });
+  const fetch = vi.fn(async (url, options) => {
+    if (url === '/api/v1/model') return Response.json({ model: 'fixture', status: 'ready' });
+    if (url === '/api/v1/scans') return Response.json([scan]);
+    if (url.endsWith('/review')) {
+      schedule.review = { approved: JSON.parse(options.body).approved };
+      return Response.json(schedule.review);
+    }
+    if (url.includes('/retry?')) {
+      expect(url).toContain('page_start=2');
+      return Response.json({ scan_id: 'retry' });
+    }
+    if (url === '/api/v1/scans/retry') return Response.json({
+      ...scan, scan_id: 'retry', filename: 'Retried tariff.pdf', parent_scan_id: 'sample',
+    });
+    return Response.json(scan);
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<App />);
+  expect(await screen.findByText('Check amount')).toBeTruthy();
+  expect(screen.getByText('04-01 through 10-31')).toBeTruthy();
+  expect(screen.getByText('Nov, Dec, Jan, Feb, Mar')).toBeTruthy();
+  expect(screen.getByText('bounds kw: 1, —')).toBeTruthy();
+  expect(screen.getByText('Previously approved')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Page 3' }));
+  expect(screen.getByTitle('Source PDF at page 3')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Page 4' }));
+  expect(screen.getByTitle('Source PDF at page 4')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Parsed schedule'), { target: { value: '5-0' } });
+  expect(screen.getByTitle('Source PDF at page 5')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Parsed schedule'), { target: { value: '1-0' } });
+  const approval = screen.getByRole('checkbox', { name: /approve this revision/ });
+  fireEvent.click(approval);
+  await waitFor(() => expect(approval.checked).toBe(false));
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/review'))).toBe(true);
+
+  fireEvent.click(screen.getByRole('button', { name: '2–4' }));
+  expect(screen.getByTitle('Source PDF at page 2')).toBeTruthy();
+  fireEvent.click(screen.getAllByRole('button', { name: 'Retry range' })[0]);
+  expect(await screen.findByRole('heading', { name: 'Retried tariff.pdf' })).toBeTruthy();
+});

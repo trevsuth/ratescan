@@ -459,3 +459,162 @@ class ApiTests(IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 409)
         finally:
             workbench.scan_task = None
+
+    async def test_model_status_and_download(self):
+        workbench = app.state.workbench
+        with patch.object(workbench, "installed_models", return_value=[]):
+            self.assertEqual(
+                (await self.client.get("/v1/model")).json()["status"], "missing"
+            )
+        with patch.object(
+            workbench, "installed_models", side_effect=httpx.ConnectError("offline")
+        ):
+            self.assertEqual(
+                (await self.client.get("/v1/model")).json()["status"], "unavailable"
+            )
+        with patch.object(workbench, "pull_model", new_callable=AsyncMock) as pull:
+            self.assertEqual(
+                (await self.client.post("/v1/model/pull")).status_code, 415
+            )
+            response = await self.client.post("/v1/model/pull", json={})
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.json()["status"], "pulling")
+            await workbench.pull_task
+            pull.assert_awaited_once()
+        with patch.object(workbench, "model_ready", return_value=True):
+            self.assertEqual(
+                (await self.client.get("/v1/model")).json()["status"], "ready"
+            )
+
+    async def test_scan_upload_saves_document_pdf_and_queue_record(self):
+        workbench = app.state.workbench
+        self.db.documents.update_one = AsyncMock()
+        self.db.scans.insert_one = AsyncMock()
+        pdf = b"%PDF-document"
+        headers = {"Content-Type": "application/pdf"}
+        with (
+            patch.object(workbench, "model_ready", return_value=True),
+            patch.object(workbench, "scan", new_callable=AsyncMock) as scan,
+            patch("api.workbench.save_pdf") as save_pdf,
+        ):
+            bad = await self.client.post("/v1/scans", headers=headers, content=b"wrong")
+            self.assertEqual(bad.status_code, 422)
+            with patch("api.workbench.MAX_UPLOAD", 10):
+                self.assertEqual(
+                    (
+                        await self.client.post(
+                            "/v1/scans", headers=headers, content=pdf
+                        )
+                    ).status_code,
+                    413,
+                )
+            response = await self.client.post(
+                "/v1/scans?validate=false&filename=sample.pdf",
+                headers=headers,
+                content=pdf,
+            )
+            self.assertEqual(response.status_code, 202)
+            await workbench.scan_task
+        scan_id = response.json()["scan_id"]
+        scan.assert_awaited_once_with(scan_id, pdf, False)
+        save_pdf.assert_awaited_once_with(self.db, scan_id, pdf)
+        self.assertEqual(
+            self.db.scans.insert_one.await_args.args[0]["filename"], "sample.pdf"
+        )
+        self.db.documents.update_one.assert_awaited_once()
+
+    async def test_scan_history_filters_benchmark_comparisons(self):
+        cursor = self.db.scans.find.return_value.sort.return_value
+        cursor.to_list = AsyncMock(return_value=[{"_id": "scan", "status": "queued"}])
+        result = (await self.client.get("/v1/scans")).json()
+        self.assertEqual(result[0]["scan_id"], "scan")
+        self.assertEqual(result[0]["status"], "failed")
+        self.assertEqual(
+            self.db.scans.find.call_args.args[0], {"benchmark_id": {"$exists": False}}
+        )
+
+    async def test_pdf_viewer_streams_only_the_requested_bytes(self):
+        self.db.scans.find_one = AsyncMock(
+            return_value={"_id": "scan", "source_id": "source"}
+        )
+        stream = AsyncMock()
+        stream.__aenter__.return_value = stream
+        stream.length = 8
+        stream.read.return_value = b"PDF"
+        with patch("api.workbench.AsyncGridFSBucket") as bucket:
+            bucket.return_value.open_download_stream = AsyncMock(return_value=stream)
+            response = await self.client.get(
+                "/v1/scans/scan/pdf", headers={"Range": "bytes=1-3"}
+            )
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response.headers["content-range"], "bytes 1-3/8")
+            self.assertEqual(response.content, b"PDF")
+            stream.seek.assert_awaited_once_with(1)
+            stream.read.assert_awaited_once_with(3)
+            response = await self.client.get(
+                "/v1/scans/scan/pdf", headers={"Range": "bytes=10-12"}
+            )
+            self.assertEqual(response.status_code, 416)
+            stream.close.assert_awaited_once()
+            bucket.return_value.open_download_stream.side_effect = NoFile("missing")
+            self.assertEqual(
+                (await self.client.get("/v1/scans/scan/pdf")).status_code, 404
+            )
+
+    async def test_retry_uses_source_pdf_and_selected_range(self):
+        workbench = app.state.workbench
+        section = {"kind": "schedule", "page_start": 2, "page_end": 3}
+        self.db.scans.find_one = AsyncMock(
+            return_value={
+                "_id": "original",
+                "source_id": "source",
+                "doc_id": "document",
+                "filename": "tariff.pdf",
+                "document_map": [section],
+            }
+        )
+        self.db.scans.insert_one = AsyncMock()
+        headers = {"Content-Type": "application/json"}
+        with (
+            patch.object(workbench, "model_ready", return_value=True),
+            patch.object(workbench, "scan", new_callable=AsyncMock) as scan,
+            patch("api.workbench.load_pdf", return_value=b"%PDF-") as load,
+        ):
+            self.assertEqual(
+                (
+                    await self.client.post("/v1/scans/original/retry?page_start=2")
+                ).status_code,
+                415,
+            )
+            bad = await self.client.post(
+                "/v1/scans/original/retry?page_start=1", headers=headers
+            )
+            self.assertEqual(bad.status_code, 404)
+            response = await self.client.post(
+                "/v1/scans/original/retry?page_start=2&validate=false", headers=headers
+            )
+            self.assertEqual(response.status_code, 202)
+            await workbench.scan_task
+        retry_id = response.json()["scan_id"]
+        load.assert_awaited_once_with(self.db, "source")
+        scan.assert_awaited_once_with(retry_id, b"%PDF-", False, section)
+        self.assertEqual(
+            self.db.scans.insert_one.await_args.args[0]["parent_scan_id"], "original"
+        )
+
+    async def test_review_records_approval_and_rejects_changed_revision(self):
+        schedule = {"revision_id": "original"}
+        self.db.scans.find_one = AsyncMock(
+            return_value={"_id": "scan", "results": [{"schedules": [schedule]}]}
+        )
+        self.db.scans.update_one = AsyncMock(
+            side_effect=[Mock(matched_count=1), Mock(matched_count=0)]
+        )
+        route = "/v1/scans/scan/revisions/original/review"
+        response = await self.client.put(route, json={"approved": True})
+        self.assertTrue(response.json()["approved"])
+        event = self.db.scans.update_one.await_args.args[1]["$push"]["review_history"]
+        self.assertEqual(event["revision_id"], "original")
+        self.assertEqual(
+            (await self.client.put(route, json={"approved": False})).status_code, 409
+        )

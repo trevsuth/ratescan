@@ -22,5 +22,11 @@ dev = [
 ]
 
 [tool.coverage.run]
-source = ["api", "poc"]
+source = ["api", "poc", "scripts"]
+branch = true
 relative_files = true
+
+[tool.coverage.report]
+fail_under = 80
+include_namespace_packages = true
+precision = 2
