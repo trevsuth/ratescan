@@ -136,6 +136,19 @@ running MongoDB instance, use `uv run --locked uvicorn api.main:app`. Set
 
 ## Continuous integration
 
+CI requires at least 80% coverage for the Python application and CLI scripts
+measured with branch coverage enabled. React separately requires at least 80%
+line, statement, function, and branch coverage across `frontend/src`.
+
+Run the same checks locally:
+
+```bash
+uv run --locked coverage run -m unittest discover -s tests
+uv run --locked coverage report
+npm --prefix frontend ci --ignore-scripts
+npm --prefix frontend test
+```
+
 GitHub Actions runs Python lint, formatting, and tests with coverage, builds and tests the
 React frontend, validates Compose configuration, and reports high and critical
 Trivy findings for both application images. SonarQube Cloud analysis runs when
