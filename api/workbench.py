@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 from pymongo.errors import PyMongoError
 from pypdf.errors import PdfReadError
 
-from poc.poc_extract import (
+from api.extraction import (
     PROMPT_VERSION,
     ExtractionPayload,
     build_prompt,
@@ -303,7 +303,7 @@ class Workbench:
                 f"--- PAGE {i + 1} ---\n{pages[i]}" for i in range(start, end + 1)
             )
         )
-        prompt = build_prompt(excerpt, allow_empty=True)
+        prompt = build_prompt(excerpt)
         if code:
             prompt = (
                 f"The document map expects schedule {code} on these pages. "
@@ -446,7 +446,7 @@ async def start_scan(request: Request, validate: bool = True):
                 "doc_id": doc_id,
                 "filename": upload_filename(request),
                 "model": MODEL,
-                "prompt_version": f"{PROMPT_VERSION}+workbench_v3",
+                "prompt_version": PROMPT_VERSION,
                 "source_id": scan_id,
                 "validation_enabled": validate,
                 "created_at": now_iso(),
@@ -623,7 +623,7 @@ async def retry_schedule(
                 "doc_id": original["doc_id"],
                 "filename": original["filename"],
                 "model": MODEL,
-                "prompt_version": f"{PROMPT_VERSION}+workbench_v3",
+                "prompt_version": PROMPT_VERSION,
                 "validation_enabled": validate,
                 "created_at": now_iso(),
                 "status": "queued",

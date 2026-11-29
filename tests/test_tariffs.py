@@ -10,7 +10,7 @@ from api.tariffs import (
     preserve_phase_charges,
     validate_schedule,
 )
-from poc.poc_extract import Schedule
+from api.extraction import Schedule
 
 SAMPLE = (
     Path(__file__).resolve().parents[1] / "data/documents/LGE-Electric-Rates-010126.pdf"

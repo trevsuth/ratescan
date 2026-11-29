@@ -6,7 +6,6 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-build --no-dev --no-install-project
 COPY api/ api/
-COPY poc/poc_extract.py poc/poc_extract.py
 
 USER 65534:65534
 CMD ["/app/.venv/bin/uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]

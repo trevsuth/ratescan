@@ -37,11 +37,11 @@ jobs:
 
       - name: Lint Python
         id: python_lint
-        run: uv run --locked --no-build ruff check --select E4,E7,E9,F api poc scripts tests
+        run: uv run --locked --no-build ruff check --select E4,E7,E9,F api tests
 
       - name: Check Python formatting
         id: python_format
-        run: uv run --locked --no-build ruff format --check api poc scripts tests
+        run: uv run --locked --no-build ruff format --check api tests
 
       - name: Run Python tests and generate coverage
         id: python_tests
@@ -134,7 +134,7 @@ jobs:
           SONAR_REGION: ${{ vars.SONAR_REGION }}
         with:
           args: >
-            -Dsonar.sources=api,poc,scripts,frontend/src
+            -Dsonar.sources=api,frontend/src
             -Dsonar.tests=tests,frontend/tests
             -Dsonar.python.coverage.reportPaths=coverage.xml
             -Dsonar.javascript.lcov.reportPaths=frontend/coverage/lcov.info

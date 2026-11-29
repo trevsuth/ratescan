@@ -4,17 +4,15 @@ RateScan extracts **structured utility rate schedules** from **text-based PDF ta
 
 ## Status
 
-The FastAPI service exposes liveness, MongoDB readiness, and document metadata written by the extraction POC. The React workbench runs scans through the API. A separate worker and JetStream job flow are planned in [the architecture overview](docs/architecture.md).
+The FastAPI service exposes liveness, MongoDB readiness, and document metadata created by scan uploads. The React workbench runs scans through the API. The [architecture overview](docs/architecture.md) describes planned MongoDB-backed restart recovery.
 
 ## What’s Here
 
 - `frontend/`: React workbench for model setup, scans, and results.
 - `api/`: FastAPI service and local scan execution.
-- `poc/poc_extract.py`: End-to-end proof of concept that ingests a PDF, detects likely schedule pages, calls Ollama, validates output, and writes artifacts to MongoDB.
-- `scripts/ollama_generate.py`: Small CLI helper for calling Ollama’s `/api/generate` endpoint.
-- `docs/architecture.md`: The intended production architecture and data flow.
+- `docs/architecture.md`: The current architecture and restart recovery design.
 - `data/documents/`: Sample PDF(s) for development.
-- `justfile`: Operational recipes for local infra and POC runs.
+- `justfile`: Operational recipes for the local Compose stack.
 
 ## Requirements
 
@@ -74,44 +72,13 @@ and charge counts. The elapsed time includes model loading when required.
 Cached models can affect timings. Counts and validation findings are useful
 for comparison, but accuracy still needs a review against the source tariff.
 
-## Quick Start (POC)
+## Useful recipes
 
-1. Start POC infrastructure (Mongo, NATS, Ollama):
+- `just check` checks MongoDB, Ollama, and the API.
+- `just ollama-list` lists installed models.
+- `just logs-ollama` tails inference logs.
 
-```bash
-just poc-up
-```
-
-2. Pull an Ollama model (example):
-
-```bash
-just ollama-pull qwen2.5:7b-instruct
-```
-
-3. Run the POC against the sample PDF:
-
-```bash
-just poc
-```
-
-This writes documents to MongoDB and logs extraction details to stdout.
-
-## POC Environment Variables
-
-- `MONGO_URI` (default `mongodb://localhost:27017/ratescan`)
-- `OLLAMA_URL` (default `http://localhost:11434`)
-- `OLLAMA_MODEL` (default `qwen2.5:7b-instruct`)
-- `UTILITY_NAME` (default `unknown_utility`)
-- `LOG_LEVEL` (default `INFO`)
-
-## Useful Recipes
-
-- `just poc` – Run the POC on the sample PDF
-- `just poc-file <path>` – Run the POC on a custom PDF
-- `just ollama-list` – List installed Ollama models
-- `just logs-ollama` – Tail Ollama logs
-
-Run `just` with no args to see the full recipe list.
+Run `just` to list all recipes.
 
 ## Local API
 
@@ -129,14 +96,13 @@ Open [Swagger UI](http://localhost:8000/docs) and
 | `GET /readyz` | Pings MongoDB and returns HTTP 503 if the ping fails. |
 | `GET /v1/documents/{doc_id}` | Returns the document ID and ingestion timestamp. Returns HTTP 404 for an unknown ID. |
 
-To look up the sample document after running the POC, use the ID logged by the
-script, including its `sha256:` prefix. To run the API on the host against a
-running MongoDB instance, use `uv run --locked uvicorn api.main:app`. Set
-`MONGO_URI` to override the default `mongodb://localhost:27017/ratescan`.
+Use the scan's `doc_id`, including its `sha256:` prefix, to look up the document.
+To run the API on the host, use `uv run --locked uvicorn api.main:app` and set
+`MONGO_URI`, `OLLAMA_URL`, or `OLLAMA_MODEL` to override the local defaults.
 
 ## Continuous integration
 
-CI requires at least 80% coverage for the Python application and CLI scripts
+CI requires at least 80% coverage for the Python API
 measured with branch coverage enabled. React separately requires at least 80%
 line, statement, function, and branch coverage across `frontend/src`.
 
@@ -158,7 +124,7 @@ runs, the workflow sends Python and React coverage to SonarQube Cloud.
 
 ## Documentation
 
-See `docs/architecture.md` for the detailed system design, data flow, and queue model.
+See `docs/architecture.md` for the service design and planned restart recovery.
 
 ## License
 

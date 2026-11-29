@@ -4,5 +4,3 @@
 api/**/__pycache__/
 !pyproject.toml
 !uv.lock
-!poc/
-!poc/poc_extract.py
