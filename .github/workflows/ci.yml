@@ -55,16 +55,22 @@ jobs:
           npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
 
+      - name: Run React tests and generate coverage
+        id: frontend_tests
+        run: npm --prefix frontend test
+
       - name: Validate Docker Compose configuration
         id: compose_config
         run: docker compose config --quiet
 
-      - name: Upload Python coverage report
+      - name: Upload Python and React coverage reports
         id: coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: application-coverage
-          path: coverage.xml
+          path: |
+            coverage.xml
+            frontend/coverage/lcov.info
           if-no-files-found: error
           retention-days: 30
 
@@ -75,6 +81,7 @@ jobs:
           PYTHON_FORMAT: ${{ steps.python_format.outcome }}
           PYTHON_TESTS: ${{ steps.python_tests.outcome }}
           FRONTEND_BUILD: ${{ steps.frontend_build.outcome }}
+          FRONTEND_TESTS: ${{ steps.frontend_tests.outcome }}
           COMPOSE_CONFIG: ${{ steps.compose_config.outcome }}
           COVERAGE_URL: ${{ steps.coverage.outputs.artifact-url }}
         run: |
@@ -85,10 +92,11 @@ jobs:
               'Python lint' "${PYTHON_LINT:-skipped}" \
               'Python formatting' "${PYTHON_FORMAT:-skipped}" \
               'Python tests' "${PYTHON_TESTS:-skipped}" \
+              'React tests' "${FRONTEND_TESTS:-skipped}" \
               'React build' "${FRONTEND_BUILD:-skipped}" \
               'Compose configuration' "${COMPOSE_CONFIG:-skipped}"
             if [[ -n "$COVERAGE_URL" ]]; then
-              printf '\n[Download Python coverage](%s)\n' "$COVERAGE_URL"
+              printf '\n[Download Python and React coverage](%s)\n' "$COVERAGE_URL"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -115,8 +123,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: application-coverage
-      - name: Verify coverage report
-        run: test -s coverage.xml
+      - name: Verify coverage reports
+        run: test -s coverage.xml && test -s frontend/coverage/lcov.info
       - name: Analyze with SonarQube Cloud
         id: sonar_scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
@@ -126,8 +134,9 @@ jobs:
         with:
           args: >
             -Dsonar.sources=api,poc,scripts,frontend/src
-            -Dsonar.tests=tests
+            -Dsonar.tests=tests,frontend/tests
             -Dsonar.python.coverage.reportPaths=coverage.xml
+            -Dsonar.javascript.lcov.reportPaths=frontend/coverage/lcov.info
             -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
             -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
 

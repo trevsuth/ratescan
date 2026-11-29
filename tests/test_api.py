@@ -2,6 +2,7 @@ from copy import deepcopy
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from gridfs import NoFile
 from httpx import ASGITransport, AsyncClient
 from pymongo.errors import ServerSelectionTimeoutError
 
@@ -170,4 +171,83 @@ class ApiTests(IsolatedAsyncioTestCase):
             self.db.scans.update_one.await_args.args[0][
                 "results.0.schedules.0.revision_id"
             ]
+        )
+
+    async def test_scan_deletion_handles_legacy_and_missing_pdf(self):
+        self.db.scans.delete_one = AsyncMock()
+        self.db.scans.find_one = AsyncMock(
+            side_effect=[
+                {"_id": "legacy"},
+                {"_id": "modern", "source_id": "pdf"},
+                None,
+                None,
+            ]
+        )
+        with patch("api.workbench.AsyncGridFSBucket") as bucket:
+            bucket.return_value.delete = AsyncMock(side_effect=NoFile("Already absent"))
+            self.assertEqual(
+                (await self.client.delete("/v1/scans/legacy")).status_code, 204
+            )
+            bucket.assert_not_called()
+            self.assertEqual(
+                (await self.client.delete("/v1/scans/modern")).status_code, 204
+            )
+            bucket.return_value.delete.assert_awaited_once_with("pdf")
+            self.assertEqual(
+                (await self.client.delete("/v1/scans/unknown")).status_code, 404
+            )
+
+    async def test_pdf_cleanup_error_does_not_restore_deleted_scan(self):
+        self.db.scans.find_one = AsyncMock(
+            side_effect=[{"_id": "scan", "source_id": "pdf"}, None]
+        )
+        self.db.scans.delete_one = AsyncMock()
+        with (
+            patch("api.workbench.AsyncGridFSBucket") as bucket,
+            self.assertLogs("api.workbench", level="ERROR") as logs,
+        ):
+            bucket.return_value.delete = AsyncMock(
+                side_effect=ServerSelectionTimeoutError()
+            )
+            response = await self.client.delete("/v1/scans/scan")
+        self.assertEqual(response.status_code, 204)
+        self.assertIn("Could not clean up PDF for deleted scan scan", logs.output[0])
+
+    async def test_correction_rejects_invalid_fields_and_stale_updates(self):
+        self.db.scans.find_one = AsyncMock(
+            return_value={
+                "_id": "scan",
+                "results": [
+                    {
+                        "schedules": [
+                            {
+                                "revision_id": "original",
+                                "charges": [{"type": "demand", "value": 2}],
+                            }
+                        ]
+                    }
+                ],
+            }
+        )
+        self.db.scans.update_one = AsyncMock(return_value=Mock(matched_count=0))
+        route = "/v1/scans/scan/revisions/original/correct"
+        for patch_data in (
+            {"type": " "},
+            {"periods": ["Unknown"]},
+            {"value": 2},
+            {"index": 10},
+        ):
+            with self.subTest(patch_data=patch_data):
+                response = await self.client.post(
+                    route, json={"index": 0, "reason": "Source", **patch_data}
+                )
+                self.assertEqual(response.status_code, 422)
+        self.db.scans.update_one.assert_not_awaited()
+        self.assertEqual(
+            (
+                await self.client.post(
+                    route, json={"index": 0, "value": 3, "reason": "Source"}
+                )
+            ).status_code,
+            409,
         )

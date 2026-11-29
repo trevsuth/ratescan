@@ -117,12 +117,12 @@ running MongoDB instance, use `uv run --locked uvicorn api.main:app`. Set
 
 ## Continuous integration
 
-GitHub Actions runs Python lint, formatting, and tests with coverage, builds the
+GitHub Actions runs Python lint, formatting, and tests with coverage, builds and tests the
 React frontend, validates Compose configuration, and reports high and critical
 Trivy findings for both application images. SonarQube Cloud analysis runs when
 `SONAR_ORGANIZATION` and `SONAR_PROJECT_KEY` are configured as repository
 variables and `SONAR_TOKEN` is configured as a repository secret. For eligible
-runs, the workflow sends Python coverage to SonarQube Cloud.
+runs, the workflow sends Python and React coverage to SonarQube Cloud.
 
 ## Documentation
 

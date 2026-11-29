@@ -354,7 +354,7 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
   );
 }
 
-function App() {
+export function App() {
   const [model, setModel] = useState(null);
   const [history, setHistory] = useState([]);
   const [historyVersion, refreshHistory] = useState(0);
@@ -475,4 +475,5 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+const root = document.getElementById('root');
+if (root) createRoot(root).render(<App />);
