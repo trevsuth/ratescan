@@ -37,7 +37,7 @@ can be disabled for a scan. It checks cited amounts and compares recognized rate
 rows and time windows with the assembled schedule.
 
 Review the saved PDF and extracted schedule side by side. Select a citation to
-jump to its source page. Approving a schedule records the approval on that exact
+jump to its source page, or enter a PDF page number. Approving a schedule records the approval on that exact
 revision. Use **Edit** on a charge row to change its type, amount, unit,
 structure, phase, applicable periods, or notes. Saving a correction keeps the
 earlier revision and requires a new approval. You can retry an individual mapped
@@ -54,6 +54,25 @@ multiple excerpts, then assembled into a schedule for validation and review. Oll
 values against the PDF. If the API restarts during a scan, upload the PDF again
 to retry. The repository includes a sample rate book at
 `data/documents/LGE-Electric-Rates-010126.pdf`.
+
+### Stop a scan
+
+Select **Stop scan** on an active scan. RateScan stops submitting work and keeps
+the schedule results it has already saved. The scan remains in history as
+**Stopped**.
+
+### Compare models
+
+Open **Model comparison**, select two to four installed Ollama models, and
+upload one text-based tariff PDF. Download additional models by name or tag
+from the same tab. RateScan runs the models sequentially with the same PDF,
+prompt settings, and automated validation.
+
+Comparison history shows each model's elapsed time, excerpts attempted and
+planned, extraction errors, validation findings, unresolved ranges, and schedule
+and charge counts. The elapsed time includes model loading when required.
+Cached models can affect timings. Counts and validation findings are useful
+for comparison, but accuracy still needs a review against the source tariff.
 
 ## Quick Start (POC)
 

@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 
+from api.benchmarks import router as benchmark_router
 from api.workbench import Workbench, router
 
 log = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="RateScan", version="0.1.0", lifespan=lifespan)
 app.include_router(router)
+app.include_router(benchmark_router)
 
 
 @app.exception_handler(PyMongoError)
