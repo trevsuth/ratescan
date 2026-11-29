@@ -2,9 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
-const active = new Set(['queued', 'reading', 'extracting']);
+const active = new Set(['queued', 'reading', 'mapping', 'extracting']);
 const statuses = {
-  queued: 'Queued', reading: 'Reading PDF', extracting: 'Extracting',
+  queued: 'Queued', reading: 'Reading PDF', mapping: 'Mapping schedules', extracting: 'Extracting',
   completed: 'Complete', partial: 'Completed with issues', failed: 'Failed',
 };
 const modelLabels = {
@@ -54,12 +54,96 @@ function Status({ value, children }) {
   return <span className={'status ' + value}>{children}</span>;
 }
 
-function Schedule({ schedule }) {
+function LegacyTiers({ tiers }) {
+  function describe(value) {
+    if (Array.isArray(value)) return value.map(describe).join(', ');
+    if (value && typeof value === 'object') {
+      return Object.entries(value).map(([key, item]) => `${key.replaceAll('_', ' ')}: ${describe(item)}`).join(' · ');
+    }
+    return String(value ?? '—');
+  }
+  return <details><summary>Rate details</summary><ul>{tiers.map((tier, i) => <li key={i}>{describe(tier)}</li>)}</ul></details>;
+}
+
+const months = Array.from({ length: 12 }, (_, index) => new Intl.DateTimeFormat('en', {
+  month: 'short', timeZone: 'UTC',
+}).format(new Date(Date.UTC(2020, index, 1))));
+
+function PeriodTable({ periods, charges, jump }) {
+  if (!periods?.length) return null;
+  return <div className="table-wrap"><table>
+    <caption>Time-of-use and seasonal periods</caption>
+    <thead><tr><th>Period</th><th>Season</th><th>Days</th><th>Hours</th><th>Charges</th><th>Source</th></tr></thead>
+    <tbody>{periods.flatMap((period, index) => (period.windows.length ? period.windows : [{}]).map((window, j) => (
+      <tr key={`${index}-${j}`}>
+        <td>{period.name}</td><td>{window.season || '—'}
+          {window.season_start && window.season_end
+            ? <small>{window.season_start} through {window.season_end}</small>
+            : window.months?.length > 0 && <small>{window.months.map(month => months[month - 1]).join(', ')}</small>}
+        </td>
+        <td>{window.days?.join(', ') || '—'}{window.holiday_rule && <small>{window.holiday_rule}</small>}</td>
+        <td>{window.start || '—'}–{window.end || '—'}{window.timezone && <small>{window.timezone}</small>}</td>
+        <td>{charges.filter(charge => charge.applicability?.periods?.some(name => name.toLowerCase() === period.name.toLowerCase()))
+          .map((charge, i) => <small key={i}>{charge.value ?? '—'} {charge.unit || ''}{charge.applicability.phase && ` · ${charge.applicability.phase}-phase`}</small>)}</td>
+        <td>{window.source && <button type="button" className="text-button" onClick={() => jump(window.source.page)}>Page {window.source.page}</button>}</td>
+      </tr>
+    )))}</tbody>
+  </table></div>;
+}
+
+function ReviewControls({ schedule, scanId, reload }) {
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const route = `/scans/${scanId}/revisions/${schedule.revision_id}`;
+
+  async function save(action, method, data) {
+    setSaving(true);
+    setError('');
+    try {
+      await api(route + '/' + action, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+      await reload();
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function correct(event) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    void save('correct', 'POST', {
+      index: Number(fields.get('charge')), value: Number(fields.get('amount')), reason: fields.get('reason'),
+    });
+  }
+
+  return <div className="review-controls">
+    <label><input type="checkbox" checked={schedule.review?.approved ?? false} disabled={saving}
+      onChange={event => { void save('review', 'PUT', { approved: event.target.checked }); }} /> I reviewed and approve this revision</label>
+    {schedule.review?.approved && <small>Approved {new Date(schedule.review.at).toLocaleString()}</small>}
+    {schedule.correction && <p>Correction recorded: {schedule.correction.reason}</p>}
+    {schedule.charges.length > 0 && <details>
+      <summary>Correct a charge amount</summary>
+      <form onSubmit={correct} className="correction-form">
+        <label>Charge <select name="charge">{schedule.charges.map((charge, index) =>
+          <option value={index} key={index}>{charge.type} · {charge.value ?? 'No amount'} {charge.unit || ''}{charge.applicability?.phase && ` · ${charge.applicability.phase}-phase`}</option>
+        )}</select></label>
+        <label>Corrected amount <input type="number" name="amount" step="any" required /></label>
+        <label>Reason <input type="text" name="reason" maxLength={500} required /></label>
+        <button type="submit" disabled={saving}>Save new revision</button>
+      </form>
+    </details>}
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
+}
+
+function Schedule({ schedule, scanId, jump, reload }) {
   return (
     <article className="schedule">
       <div className="schedule-head">
         <h4>{schedule.schedule_name}</h4>
         {schedule.schedule_code && <span className="code">{schedule.schedule_code}</span>}
+        {schedule.service_phase && <span>{schedule.service_phase}-phase service</span>}
       </div>
       {(schedule.customer_class || schedule.effective_date) && (
         <p className="meta">{[schedule.customer_class, schedule.effective_date && `Effective ${schedule.effective_date}`].filter(Boolean).join(' · ')}</p>
@@ -80,46 +164,111 @@ function Schedule({ schedule }) {
             <tr key={index}>
               <td>{charge.type}</td><td>{charge.value ?? '—'}</td><td>{charge.unit ?? '—'}</td>
               <td>
-                {[charge.structure, charge.notes].filter(Boolean).join(' · ') || '—'}
-                {charge.tiers?.length > 0 && <details><summary>Tiers</summary><pre>{JSON.stringify(charge.tiers, null, 2)}</pre></details>}
+                {[charge.applicability?.phase && `${charge.applicability.phase}-phase`, charge.applicability?.periods?.join(", "), charge.structure, charge.notes].filter(Boolean).join(' · ') || '—'}
+                {charge.tiers?.length > 0 && <LegacyTiers tiers={charge.tiers} />}
               </td>
             </tr>
           ))}</tbody>
         </table></div>
       )}
+      <PeriodTable periods={schedule.periods} charges={schedule.charges} jump={jump} />
+      {schedule.validation && <details className="citations">
+        <summary>Automated validation · {({passed: 'Passed', issues: 'Issues found', skipped: 'Skipped'})[schedule.validation.status]}</summary>
+        {schedule.validation.issues.length > 0 && <ul>{schedule.validation.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>}
+      </details>}
       <details className="citations">
         <summary>Source citations ({schedule.citations.length})</summary>
         {schedule.citations.map((cite, index) => (
-          <blockquote key={index}><small>Page {cite.page} · {cite.field}</small><div>{cite.snippet}</div></blockquote>
+          <blockquote key={index}><small><button type="button" className="text-button" onClick={() => jump(cite.page)}>Page {cite.page}</button> · {cite.field}</small><div>{cite.snippet}</div></blockquote>
         ))}
       </details>
+      {schedule.revision_id && <ReviewControls key={schedule.revision_id} schedule={schedule} scanId={scanId} reload={reload} />}
     </article>
   );
 }
 
-function ScanResult({ scan }) {
+function ScanResult({ scan, reload, onRetry, canRetry, validate }) {
+  const [page, setPage] = useState(null);
+  const [selection, setSelection] = useState('');
+  const [retryError, setRetryError] = useState('');
+  const [retrying, setRetrying] = useState(false);
   if (!scan) return <div className="empty"><Icon name="file" size={30} /><h3>No scan selected</h3><p>Upload a rate book or select a scan from history.</p></div>;
   const running = active.has(scan.status);
   const results = scan.results || [];
-  const scheduleCount = results.reduce((sum, batch) => sum + (batch.schedules?.length || 0), 0);
+  const schedules = results.flatMap(batch => (batch.schedules || []).map((schedule, index) => ({
+    batch, schedule, key: `${batch.page_start}-${index}`,
+  })));
+  const current = schedules.find(item => item.key === selection) ?? schedules[0];
+  const pdfPage = page ?? current?.batch.page_start ?? 1;
+  const pdf = `/api/v1/scans/${scan.scan_id}/pdf#page=${pdfPage}`;
+  const unresolved = scan.document_map?.filter(section => section.kind === 'unresolved') || [];
+
+  async function retry(section) {
+    setRetrying(true);
+    setRetryError('');
+    try {
+      const result = await api(`/scans/${scan.scan_id}/retry?page_start=${section.page_start}&validate=${validate}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      });
+      onRetry(result.scan_id);
+    } catch (error) {
+      setRetryError(error.message);
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   return (
     <div className="scan-result">
       <div className="section-title"><h3>{scan.filename}</h3><Status value={scan.status}>{statuses[scan.status]}</Status></div>
-      <p className="meta">{scan.model} · {new Date(scan.created_at).toLocaleString()}</p>
+      <p className="meta">{scan.model} · {new Date(scan.created_at).toLocaleString()}{scan.parent_scan_id && ' · Range retry'}</p>
       {running && <div className="scan-progress" role="status">
-        <p>{scan.total ? `${scan.completed} of ${scan.total} page batches processed` : statuses[scan.status]}</p>
+        <p>{scan.total ? `${scan.completed} of ${scan.total} mapped excerpts processed` : statuses[scan.status]}</p>
         <progress max={scan.total || 1} value={scan.total ? scan.completed : undefined} aria-label="Scan progress" />
         {scan.page_start && <p className="meta">Processing PDF pages {scan.page_start}–{scan.page_end}</p>}
       </div>}
       {scan.error && <p className="error" role="alert">{scan.error}</p>}
-      {!running && !scan.error && <p>{scheduleCount} extracted {scheduleCount === 1 ? 'schedule' : 'schedules'}. Review charges and citations against the original PDF.</p>}
-      {results.filter(batch => batch.error || batch.schedules?.length).map(batch => (
-        <section className="batch" key={batch.page_start}>
-          <h4 className="batch-title">PDF pages {batch.page_start}–{batch.page_end}</h4>
-          {batch.error && <p className="error">{batch.error}</p>}
-          {batch.schedules?.map((schedule, index) => <Schedule key={index} schedule={schedule} />)}
+      {scan.document_map && <details className="document-map">
+        <summary>Document map · {scan.parent_scan_id ? 'Selected range' : `${scan.page_count} pages`}{unresolved.length > 0 && ` · ${unresolved.length} unresolved ranges`}</summary>
+        <div className="table-wrap"><table>
+          <thead><tr><th>PDF pages</th><th>Classification</th><th>Action</th></tr></thead>
+          <tbody>{scan.document_map.map(section => <tr key={section.page_start}>
+            <td><button type="button" className="text-button" onClick={() => setPage(section.page_start)}>{section.page_start}–{section.page_end}</button></td>
+            <td>{section.kind === 'schedule' ? [section.code, section.index_start && 'Index matched'].filter(Boolean).join(' · ') : section.kind === 'non_schedule' ? 'Non-schedule' : ['Unresolved', section.code, section.headings?.join(', '), section.boundary_note].filter(Boolean).join(' · ')}</td>
+            <td>{section.kind !== 'non_schedule' && scan.source_id && <button type="button" className="text-button" disabled={!canRetry || running || retrying}
+              onClick={() => { void retry(section); }}>Retry range</button>}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </details>}
+      {scan.coverage_validation?.issues?.length > 0 && <details className="document-map">
+        <summary>Document validation · Issues found</summary>
+        <ul>{scan.coverage_validation.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>
+      </details>}
+      {retryError && <p className="error" role="alert">{retryError}</p>}
+      {results.filter(batch => batch.error).map(batch => <p key={batch.page_start} className="error">Pages {batch.page_start}–{batch.page_end} · {batch.error}</p>)}
+      <div className="comparison">
+        <section className="pdf-pane">
+          <div className="section-title"><h3>Source PDF</h3>{scan.source_id && <a href={pdf} target="_blank" rel="noreferrer">Open PDF</a>}</div>
+          {scan.source_id ? <iframe key={pdf} src={pdf} title={`Source PDF at page ${pdfPage}`} /> : <p className="meta">The original PDF was not retained for this scan.</p>}
         </section>
-      ))}
+        <section className="parsed-pane">
+          <label className="schedule-selector">Parsed schedule
+            <select value={current?.key || ''} disabled={!schedules.length} onChange={event => { setSelection(event.target.value); setPage(null); }}>
+              {!schedules.length && <option value="">No schedules yet</option>}
+              {schedules.map(item => <option key={item.key} value={item.key}>{item.schedule.schedule_name} · pp. {item.batch.page_start}–{item.batch.page_end}</option>)}
+            </select>
+          </label>
+          {current && <Schedule schedule={current.schedule} scanId={scan.scan_id} jump={setPage} reload={reload} />}
+        </section>
+      </div>
+      {scan.revision_history?.length > 0 && <details className="document-map">
+        <summary>Previous schedule revisions ({scan.revision_history.length})</summary>
+        {scan.revision_history.map(schedule => <article key={schedule.revision_id} className="schedule">
+          <h4>{schedule.schedule_name}</h4>
+          <p>{schedule.review?.approved ? 'Previously approved' : 'Unapproved revision'}</p>
+          <ul>{schedule.charges.map((charge, index) => <li key={index}>{charge.type} · {charge.value ?? '—'} {charge.unit || ''}</li>)}</ul>
+        </article>)}
+      </details>}
     </div>
   );
 }
@@ -130,6 +279,7 @@ function App() {
   const [selected, setSelected] = useState(null);
   const [scan, setScan] = useState(null);
   const [file, setFile] = useState(null);
+  const [validate, setValidate] = useState(true);
   const [modelError, setModelError] = useState('');
   const [scanError, setScanError] = useState('');
   const [historyError, setHistoryError] = useState('');
@@ -164,7 +314,7 @@ function App() {
     setStarting(true);
     setScanError('');
     try {
-      const { scan_id } = await api(`/scans?filename=${encodeURIComponent(file.name)}`, {
+      const { scan_id } = await api(`/scans?filename=${encodeURIComponent(file.name)}&validate=${validate}`, {
         method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: file,
       });
       setResultError('');
@@ -207,6 +357,7 @@ function App() {
             <div className="section-title"><span className="section-icon"><Icon name="upload" /></span><h2>Upload rate book</h2></div>
             <form onSubmit={submit}>
               <label className="file-picker"><Icon name="file" size={18} /><span>{file?.name || 'Choose a PDF'}</span><input aria-label="Choose a rate book PDF" type="file" accept=".pdf,application/pdf" onChange={chooseFile} /></label>
+              <label className="validation-option"><input type="checkbox" checked={validate} onChange={event => setValidate(event.target.checked)} /> Validate extraction</label>
               <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || model?.status !== 'ready' || scanRunning || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : 'Run scan'}</button></div>
             </form>
             {scanError && <p className="error" role="alert">{scanError}</p>}
@@ -227,7 +378,9 @@ function App() {
           <section className="panel review">
             <div className="section-title"><Icon name="file" /><h2>Scan results</h2></div>
             {resultError && <p className="error" role="alert">{resultError}</p>}
-            {selected && !selectedScan && !resultError ? <p className="meta" role="status">Loading scan…</p> : <ScanResult scan={selectedScan} />}
+            {selected && !selectedScan && !resultError ? <p className="meta" role="status">Loading scan…</p> : <ScanResult key={selectedScan?.scan_id} scan={selectedScan} validate={validate}
+              canRetry={!scanRunning && model?.status === 'ready'} onRetry={setSelected}
+              reload={async () => { setScan(await api(`/scans/${selected}`)); }} />}
           </section>
         </div>
       </main>

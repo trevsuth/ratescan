@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import BinaryIO, List, Optional, Tuple
+from typing import Annotated, BinaryIO, List, Literal, Optional, Tuple
 
 import httpx
 from loguru import logger
@@ -177,11 +177,44 @@ class Eligibility(BaseModel):
     exclusions: Optional[str] = None
 
 
+Clock = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+class TimeWindow(BaseModel):
+    start: Clock | None = None
+    end: Clock | Literal["24:00"] | None = None
+    days: list[Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]] = Field(
+        default_factory=list
+    )
+    season: str | None = None
+    months: list[Annotated[int, Field(ge=1, le=12)]] = Field(default_factory=list)
+    season_start: str | None = Field(
+        default=None, pattern=r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    )
+    season_end: str | None = Field(
+        default=None, pattern=r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    )
+    timezone: str | None = None
+    holiday_rule: str | None = None
+    source: Citation | None = None
+
+
+class RatePeriod(BaseModel):
+    name: str
+    windows: list[TimeWindow] = Field(default_factory=list)
+
+
+class ChargeApplicability(BaseModel):
+    phase: Literal[1, 3] | None = None
+    periods: list[str] = Field(default_factory=list)
+
+
 class Charge(BaseModel):
     type: str
     value: Optional[float] = None
     unit: Optional[str] = None
     structure: Optional[str] = None
+    applicability: ChargeApplicability = Field(default_factory=ChargeApplicability)
     tiers: Optional[list] = None
     notes: Optional[str] = None
 
@@ -192,6 +225,8 @@ class Schedule(BaseModel):
     effective_date: Optional[str] = None
     customer_class: Optional[str] = None
     eligibility: Eligibility
+    service_phase: Literal[1, 3] | None = None
+    periods: list[RatePeriod] = Field(default_factory=list)
     charges: List[Charge]
     citations: List[Citation]
 
@@ -255,6 +290,37 @@ def build_prompt(schedule_text: str, *, allow_empty: bool = False) -> str:
             "Return an empty schedules array if the excerpt contains no schedule."
         )
 
+    if allow_empty:
+        schedule_hint = schema_hint["schedules"][0]
+        schedule_hint["service_phase"] = "1|3|null"
+        schedule_hint["periods"] = [
+            {
+                "name": "string",
+                "windows": [
+                    {
+                        "start": "HH:MM|null",
+                        "end": "HH:MM or 24:00|null",
+                        "days": ["Mon|Tue|Wed|Thu|Fri|Sat|Sun"],
+                        "season": "string|null",
+                        "months": ["month number 1-12"],
+                        "season_start": "MM-DD|null",
+                        "season_end": "MM-DD|null",
+                        "timezone": "tariff clock convention|null",
+                        "holiday_rule": "string|null",
+                        "source": {
+                            "field": "periods",
+                            "page": 1,
+                            "snippet": "verbatim text",
+                        },
+                    }
+                ],
+            }
+        ]
+        schedule_hint["charges"][0]["applicability"] = {
+            "phase": "1|3|null",
+            "periods": ["exact period names"],
+        }
+
     # IMPORTANT: spell out "no code fences" because many models default to ```json
     return f"""
 You are an information extraction engine. {scope}
@@ -275,8 +341,20 @@ CITATION RULES:
 
 CHARGE RULES:
 - Include customer charge, energy charge, and demand charge if present.
-- If charges are tiered or TOU, set structure accordingly and put details in "tiers" (can be a list of dicts).
+- Set structure for each charge. Use "tiers" for {
+        ("quantity tiers only" if allow_empty else "quantity tiers and TOU details")
+    }.
 - If you cannot reliably structure tiers, set tiers=null and include a short description in notes.
+{
+        (
+            "- Use periods and applicability for TOU and seasonal rules, leaving tiers for quantity tiers. "
+            "Include each separate peak window, preserve overlapping Base and Peak rules, "
+            "and record the exact time basis and holiday treatment. Use 00:00 to 24:00 for all hours. "
+            "Emit separate charges for single-phase and three-phase amounts with applicability.phase 1 and 3."
+            if allow_empty
+            else ""
+        )
+    }
 
 TARIFF EXCERPT:
 <<<BEGIN EXCERPT>>>
@@ -326,20 +404,27 @@ def get_db():
 
 
 def read_pdf_pages(
-    source: str | BinaryIO, *, max_pages: int | None = None
+    source: str | BinaryIO,
+    *,
+    max_pages: int | None = None,
+    page_range: tuple[int, int] | None = None,
 ) -> List[str]:
     logger.info("Reading PDF {}", source)
     reader = PdfReader(source)
     if max_pages is not None and len(reader.pages) > max_pages:
         raise ValueError(f"PDFs must have {max_pages} pages or fewer.")
-    pages: List[str] = []
-    for i, p in enumerate(reader.pages):
+    first, last = page_range or (1, len(reader.pages))
+    if page_range and not 1 <= first <= last <= len(reader.pages):
+        raise ValueError("Requested PDF page range is outside the document.")
+    pages: List[str] = [""] * len(reader.pages)
+    for i in range(first - 1, last):
+        p = reader.pages[i]
         try:
             text = p.extract_text() or ""
         except Exception as e:
             logger.warning("Failed extracting page {}: {}", i + 1, e)
             text = ""
-        pages.append(text)
+        pages[i] = text
     logger.info("Extracted {} pages from PDF", len(pages))
     return pages
 

@@ -2,8 +2,9 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from fastapi import HTTPException
 
-from api.workbench import MODEL, Workbench, candidate_batches, present_scan
+from api.workbench import MODEL, Workbench, pdf_range, present_scan
 
 
 class WorkbenchTests(IsolatedAsyncioTestCase):
@@ -33,8 +34,13 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         db = Mock()
         db.scans.update_one = AsyncMock()
         workbench = Workbench(db, None)
-        pages = ["Customer charge"] * 4
-        schedule = {"schedule_name": "Residential"}
+        pages = ["Standard Rate   RS", "Standard Rate   GS"]
+        schedule = {
+            "schedule_name": "Residential",
+            "eligibility": {"summary": ""},
+            "charges": [],
+            "citations": [],
+        }
         workbench.extract = AsyncMock(
             side_effect=[[schedule], ValueError("bad output")]
         )
@@ -43,20 +49,18 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
             patch("api.workbench.read_pdf_pages", return_value=pages),
             self.assertLogs("api.workbench", level="ERROR"),
         ):
-            await workbench.scan("example", b"%PDF-")
+            await workbench.scan("example", b"%PDF-", validate=False)
 
         changes = [call.args[1] for call in db.scans.update_one.await_args_list]
-        self.assertEqual(changes[1]["$set"], {"status": "extracting", "total": 2})
+        self.assertEqual(changes[1]["$set"], {"status": "mapping"})
+        self.assertEqual(changes[2]["$set"]["total"], 2)
         batches = [change for change in changes if "$push" in change]
-        self.assertEqual(batches[0]["$push"]["results"]["schedules"], [schedule])
-        self.assertEqual(batches[1]["$set"]["completed"], 2)
+        first = batches[0]["$push"]["results"]["schedules"][0]
+        self.assertEqual(first["schedule_name"], schedule["schedule_name"])
+        self.assertEqual(first["validation"]["status"], "skipped")
+        self.assertIn({"$set": {"completed": 2}}, changes)
         self.assertIn("error", batches[1]["$push"]["results"])
         self.assertEqual(changes[-1]["$set"]["status"], "partial")
-
-    def test_batches_cover_all_candidate_ranges_without_overlap(self):
-        pages = [""] * 12
-        pages[0] = pages[10] = "Customer charge"
-        self.assertEqual(candidate_batches(pages), [(0, 2), (10, 11)])
 
     def test_result_from_an_interrupted_scan_is_recoverable(self):
         result = present_scan(
@@ -65,3 +69,59 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["results"], [1])
+
+    def test_pdf_ranges_for_browser_viewers(self):
+        self.assertEqual(pdf_range(None, 100), (0, 99))
+        self.assertEqual(pdf_range("bytes=5-10", 100), (5, 10))
+        self.assertEqual(pdf_range("bytes=-10", 100), (90, 99))
+        self.assertEqual(pdf_range("bytes=95-", 100), (95, 99))
+        with self.assertRaises(HTTPException) as error:
+            pdf_range("bytes=100-", 100)
+        self.assertEqual(error.exception.status_code, 416)
+
+    async def test_scan_publishes_one_revision_for_a_split_schedule(self):
+        db = Mock()
+        db.scans.update_one = AsyncMock()
+        workbench = Workbench(db, None)
+        workbench.extract = AsyncMock(
+            side_effect=[
+                [
+                    {
+                        "schedule_name": "Residential",
+                        "schedule_code": "RS",
+                        "eligibility": {"summary": ""},
+                        "charges": [{"type": "energy", "value": 0.12}],
+                        "citations": [
+                            {"field": "charges[0].value", "page": 1, "snippet": "$0.12"}
+                        ],
+                    }
+                ],
+                [
+                    {
+                        "schedule_name": "Residential continuation",
+                        "schedule_code": "RS",
+                        "eligibility": {"summary": ""},
+                        "charges": [{"type": "customer", "value": 1}],
+                        "citations": [
+                            {"field": "charges[0].value", "page": 2, "snippet": "$1"}
+                        ],
+                    }
+                ],
+            ]
+        )
+        pages = ["Standard Rate   RS\nEnergy $0.12", "Standard Rate   RS\nCustomer $1"]
+        with (
+            patch("api.workbench.read_pdf_pages", return_value=pages),
+            patch("api.tariffs.CHAR_BUDGET", 40),
+        ):
+            await workbench.scan("example", b"%PDF-")
+        changes = [call.args[1] for call in db.scans.update_one.await_args_list]
+        results = [
+            change["$push"]["results"] for change in changes if "$push" in change
+        ]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(results[0]["schedules"]), 1)
+        schedule = results[0]["schedules"][0]
+        self.assertEqual([item["value"] for item in schedule["charges"]], [0.12, 1])
+        self.assertEqual(schedule["validation"]["status"], "passed")
+        self.assertEqual(workbench.extract.await_count, 2)
