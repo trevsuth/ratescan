@@ -26,7 +26,7 @@ jobs:
           version: '0.13.8'
 
       - name: Install locked Python dependencies
-        run: uv sync --locked
+        run: uv sync --locked --no-build
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -37,22 +37,22 @@ jobs:
 
       - name: Lint Python
         id: python_lint
-        run: uv run --locked ruff check --select E4,E7,E9,F api poc scripts tests
+        run: uv run --locked --no-build ruff check --select E4,E7,E9,F api poc scripts tests
 
       - name: Check Python formatting
         id: python_format
-        run: uv run --locked ruff format --check api poc scripts tests
+        run: uv run --locked --no-build ruff format --check api poc scripts tests
 
       - name: Run Python tests and generate coverage
         id: python_tests
         run: |
-          uv run --locked coverage run -m unittest discover -s tests -v
-          uv run --locked coverage xml
+          uv run --locked --no-build coverage run -m unittest discover -s tests -v
+          uv run --locked --no-build coverage xml
 
       - name: Build React frontend
         id: frontend_build
         run: |
-          npm --prefix frontend ci
+          npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
 
       - name: Validate Docker Compose configuration

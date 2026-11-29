@@ -31,10 +31,10 @@ function usePoll(load, key, interval, onData, onError) {
       } catch (error) {
         if (!cancelled) onError(error.message);
       } finally {
-        if (!cancelled && interval) timer = setTimeout(poll, interval);
+        if (!cancelled && interval) timer = setTimeout(() => { void poll(); }, interval);
       }
     }
-    if (key != null) poll();
+    if (key != null) void poll();
     return () => { cancelled = true; clearTimeout(timer); };
   }, [key, interval]);
 }
@@ -201,13 +201,13 @@ function App() {
             {model?.status === 'pulling' && <div role="status"><progress aria-label="Model layer download progress" max={model.total || 1} value={model.total ? model.completed : undefined} /><p className="meta download-message">{model.total ? `Downloading model layer · ${Math.floor((model.completed || 0) / model.total * 100)}%` : model.message}</p></div>}
             {model?.status !== 'pulling' && model?.message && <p className="meta">{model.message}</p>}
             {modelError && <p className="error" role="alert">{modelError}</p>}
-            {['missing', 'failed'].includes(model?.status) && <button className="secondary" onClick={pull} disabled={pulling}><Icon name="model" size={18} />{pulling ? 'Starting download…' : 'Download model'}</button>}
+            {['missing', 'failed'].includes(model?.status) && <button type="button" className="secondary" onClick={pull} disabled={pulling}><Icon name="model" size={18} />{pulling ? 'Starting download…' : 'Download model'}</button>}
           </section>
           <section className="panel setup">
             <div className="section-title"><span className="section-icon"><Icon name="upload" /></span><h2>Upload rate book</h2></div>
             <form onSubmit={submit}>
               <label className="file-picker"><Icon name="file" size={18} /><span>{file?.name || 'Choose a PDF'}</span><input aria-label="Choose a rate book PDF" type="file" accept=".pdf,application/pdf" onChange={chooseFile} /></label>
-              <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button disabled={!file || model?.status !== 'ready' || scanRunning || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : 'Run scan'}</button></div>
+              <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || model?.status !== 'ready' || scanRunning || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : 'Run scan'}</button></div>
             </form>
             {scanError && <p className="error" role="alert">{scanError}</p>}
           </section>
@@ -218,7 +218,7 @@ function App() {
             {historyError && <p className="error" role="alert">{historyError}</p>}
             {!history.length && !historyError && <p className="meta">No scans yet.</p>}
             <ul>{history.map(item => (
-              <li key={item.scan_id}><button className="history-item" aria-current={selected === item.scan_id ? 'true' : undefined} onClick={() => { setSelected(item.scan_id); setResultError(''); }}>
+              <li key={item.scan_id}><button type="button" className="history-item" aria-current={selected === item.scan_id ? 'true' : undefined} onClick={() => { setSelected(item.scan_id); setResultError(''); }}>
                 <span className="history-name">{item.filename}</span>
                 <span className="history-meta"><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleDateString()}</time><Status value={item.status}>{statuses[item.status]}</Status></span>
               </button></li>

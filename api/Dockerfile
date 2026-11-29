@@ -4,7 +4,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-build --no-dev --no-install-project
 COPY api/ api/
 COPY poc/poc_extract.py poc/poc_extract.py
 
