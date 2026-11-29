@@ -44,8 +44,12 @@ class ApiTests(IsolatedAsyncioTestCase):
         )
 
     async def test_unknown_document_returns_not_found(self):
-        self.assertEqual((await self.client.get("/v1/documents/unknown")).status_code, 404)
+        self.assertEqual(
+            (await self.client.get("/v1/documents/unknown")).status_code, 404
+        )
 
     async def test_document_lookup_reports_mongo_unavailability(self):
         self.db.documents.find_one.side_effect = ServerSelectionTimeoutError()
-        self.assertEqual((await self.client.get("/v1/documents/unknown")).status_code, 503)
+        self.assertEqual(
+            (await self.client.get("/v1/documents/unknown")).status_code, 503
+        )

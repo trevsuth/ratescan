@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import BinaryIO, List, Optional, Tuple
 
 import httpx
 from loguru import logger
@@ -205,7 +205,7 @@ class ExtractionPayload(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def build_prompt(schedule_text: str) -> str:
+def build_prompt(schedule_text: str, *, allow_empty: bool = False) -> str:
     logger.debug("Building extraction prompt (chars={})", len(schedule_text))
 
     # Keep the schema concrete and small-model-friendly.
@@ -247,9 +247,17 @@ def build_prompt(schedule_text: str) -> str:
         ]
     }
 
+    scope = "Extract ONE OR MORE utility rate schedules from the tariff excerpt."
+    if allow_empty:
+        scope = (
+            "Extract actual utility rate schedules from the tariff excerpt. "
+            "An index entry or a reference to another schedule is not a schedule. "
+            "Return an empty schedules array if the excerpt contains no schedule."
+        )
+
     # IMPORTANT: spell out "no code fences" because many models default to ```json
     return f"""
-You are an information extraction engine. Extract ONE OR MORE utility rate schedules from the tariff excerpt.
+You are an information extraction engine. {scope}
 
 OUTPUT REQUIREMENTS (must follow exactly):
 - Output MUST be a single JSON object, and MUST start with '{{' and end with '}}'.
@@ -317,9 +325,13 @@ def get_db():
 # ---------------------------------------------------------------------------
 
 
-def read_pdf_pages(path: str) -> List[str]:
-    logger.info("Reading PDF {}", path)
-    reader = PdfReader(path)
+def read_pdf_pages(
+    source: str | BinaryIO, *, max_pages: int | None = None
+) -> List[str]:
+    logger.info("Reading PDF {}", source)
+    reader = PdfReader(source)
+    if max_pages is not None and len(reader.pages) > max_pages:
+        raise ValueError(f"PDFs must have {max_pages} pages or fewer.")
     pages: List[str] = []
     for i, p in enumerate(reader.pages):
         try:

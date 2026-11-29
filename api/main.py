@@ -1,15 +1,21 @@
 """HTTP entry point for the RateScan service."""
 
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 
+from api.workbench import Workbench, router
+
+log = logging.getLogger(__name__)
 DEFAULT_MONGO_URI = "mongodb://localhost:27017/ratescan"
 
 
@@ -24,10 +30,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         os.getenv("MONGO_URI", DEFAULT_MONGO_URI), timeoutMS=2000
     ) as client:
         app.state.db = client.get_default_database("ratescan")
-        yield
+        async with httpx.AsyncClient(
+            base_url=os.getenv("OLLAMA_URL", "http://localhost:11434")
+        ) as ollama:
+            workbench = Workbench(app.state.db, ollama)
+            app.state.workbench = workbench
+            try:
+                yield
+            finally:
+                await workbench.close()
 
 
 app = FastAPI(title="RateScan", version="0.1.0", lifespan=lifespan)
+app.include_router(router)
+
+
+@app.exception_handler(PyMongoError)
+async def mongo_unavailable(request: Request, exc: PyMongoError) -> JSONResponse:
+    log.error("MongoDB operation failed for %s", request.url.path, exc_info=exc)
+    return JSONResponse({"detail": "MongoDB unavailable."}, status_code=503)
 
 
 @app.get("/healthz")
