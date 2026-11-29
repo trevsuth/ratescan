@@ -16,7 +16,10 @@ async function api(path, options) {
   const response = await fetch('/api/v1' + path, options);
   const data = await response.json().catch(() => null);
   if (response.status === 413) throw new Error('PDFs must be 30 MB or smaller.');
-  if (!response.ok) throw new Error(data?.detail || 'RateScan could not reach the API.');
+  if (!response.ok) {
+    const detail = Array.isArray(data?.detail) ? data.detail.map(issue => issue.msg).join(' ') : data?.detail;
+    throw new Error(detail || 'RateScan could not reach the API.');
+  }
   return data;
 }
 
@@ -109,35 +112,82 @@ function ReviewControls({ schedule, scanId, reload }) {
     }
   }
 
-  function correct(event) {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    void save('correct', 'POST', {
-      index: Number(fields.get('charge')), value: Number(fields.get('amount')), reason: fields.get('reason'),
-    });
-  }
-
   return <div className="review-controls">
     <label><input type="checkbox" checked={schedule.review?.approved ?? false} disabled={saving}
       onChange={event => { void save('review', 'PUT', { approved: event.target.checked }); }} /> I reviewed and approve this revision</label>
     {schedule.review?.approved && <small>Approved {new Date(schedule.review.at).toLocaleString()}</small>}
     {schedule.correction && <p>Correction recorded: {schedule.correction.reason}</p>}
-    {schedule.charges.length > 0 && <details>
-      <summary>Correct a charge amount</summary>
-      <form onSubmit={correct} className="correction-form">
-        <label>Charge <select name="charge">{schedule.charges.map((charge, index) =>
-          <option value={index} key={index}>{charge.type} · {charge.value ?? 'No amount'} {charge.unit || ''}{charge.applicability?.phase && ` · ${charge.applicability.phase}-phase`}</option>
-        )}</select></label>
-        <label>Corrected amount <input type="number" name="amount" step="any" required /></label>
-        <label>Reason <input type="text" name="reason" maxLength={500} required /></label>
-        <button type="submit" disabled={saving}>Save new revision</button>
-      </form>
-    </details>}
     {error && <p className="error" role="alert">{error}</p>}
   </div>;
 }
 
+function ChargeEditor({ charge, index, periods, route, reload, close }) {
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  async function save(event) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const optionalText = name => String(fields.get(name)).trim() || null;
+    const amount = fields.get('value');
+    const phase = fields.get('phase');
+    const data = {
+      index,
+      type: optionalText('type'),
+      value: amount === '' ? null : Number(amount),
+      unit: optionalText('unit'),
+      structure: optionalText('structure'),
+      phase: phase ? Number(phase) : null,
+      notes: optionalText('notes'),
+      reason: optionalText('reason'),
+    };
+    const assigned = charge.applicability?.periods || [];
+    const displayed = new Set(periods.map(period => period.name));
+    const selected = new Set(fields.getAll('period'));
+    if (periods.some(period => selected.has(period.name) !== assigned.includes(period.name))) {
+      data.periods = [...selected].filter(name => displayed.has(name));
+    }
+    setError('');
+    setSaving(true);
+    try {
+      await api(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+      await reload();
+      close();
+    } catch (problem) {
+      setError(problem.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="correction-form charge-editor" onSubmit={event => { void save(event); }}>
+    <h4>Edit charge {index + 1}</h4>
+    <div className="charge-fields">
+      <label>Charge type <input name="type" defaultValue={charge.type} maxLength={100} required /></label>
+      <label>Amount <input type="number" name="value" defaultValue={charge.value ?? ''} step="any" /></label>
+      <label>Unit <input name="unit" defaultValue={charge.unit ?? ''} maxLength={100} /></label>
+      <label>Structure <input name="structure" defaultValue={charge.structure ?? ''} maxLength={100} /></label>
+      <label>Phase <select name="phase" defaultValue={charge.applicability?.phase ?? ''}>
+        <option value="">Unspecified</option><option value="1">Single-phase</option><option value="3">Three-phase</option>
+      </select></label>
+    </div>
+    {periods.length > 0 && <fieldset className="period-options">
+      <legend>Applicable periods</legend>
+      {periods.map((period, i) => <label key={i}><input type="checkbox" name="period" value={period.name}
+        defaultChecked={charge.applicability?.periods?.includes(period.name)} /> {period.name}</label>)}
+    </fieldset>}
+    <label>Notes <textarea name="notes" defaultValue={charge.notes ?? ''} maxLength={2000} rows={2} /></label>
+    <label>Reason for this correction <input name="reason" maxLength={500} required /></label>
+    {error && <p className="error" role="alert">{error}</p>}
+    <div className="action-row">
+      <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save new revision'}</button>
+      <button type="button" className="secondary" disabled={saving} onClick={close}>Cancel</button>
+    </div>
+  </form>;
+}
+
 function Schedule({ schedule, scanId, jump, reload }) {
+  const [editIndex, setEditIndex] = useState(null);
   return (
     <article className="schedule">
       <div className="schedule-head">
@@ -159,7 +209,7 @@ function Schedule({ schedule, scanId, jump, reload }) {
       )}
       {schedule.charges.length > 0 && (
         <div className="table-wrap"><table>
-          <thead><tr><th>Charge</th><th>Value</th><th>Unit</th><th>Details</th></tr></thead>
+          <thead><tr><th>Charge</th><th>Value</th><th>Unit</th><th>Details</th><th>Actions</th></tr></thead>
           <tbody>{schedule.charges.map((charge, index) => (
             <tr key={index}>
               <td>{charge.type}</td><td>{charge.value ?? '—'}</td><td>{charge.unit ?? '—'}</td>
@@ -167,10 +217,14 @@ function Schedule({ schedule, scanId, jump, reload }) {
                 {[charge.applicability?.phase && `${charge.applicability.phase}-phase`, charge.applicability?.periods?.join(", "), charge.structure, charge.notes].filter(Boolean).join(' · ') || '—'}
                 {charge.tiers?.length > 0 && <LegacyTiers tiers={charge.tiers} />}
               </td>
+              <td><button type="button" className="text-button" aria-label={`Edit charge ${index + 1}`}
+                aria-expanded={editIndex === index} onClick={() => setEditIndex(editIndex === index ? null : index)}>Edit</button></td>
             </tr>
           ))}</tbody>
         </table></div>
       )}
+      {editIndex !== null && <ChargeEditor key={editIndex} charge={schedule.charges[editIndex]} index={editIndex} periods={schedule.periods || []}
+        route={`/scans/${scanId}/revisions/${schedule.revision_id}/correct`} reload={reload} close={() => setEditIndex(null)} />}
       <PeriodTable periods={schedule.periods} charges={schedule.charges} jump={jump} />
       {schedule.validation && <details className="citations">
         <summary>Automated validation · {({passed: 'Passed', issues: 'Issues found', skipped: 'Skipped'})[schedule.validation.status]}</summary>
@@ -187,11 +241,14 @@ function Schedule({ schedule, scanId, jump, reload }) {
   );
 }
 
-function ScanResult({ scan, reload, onRetry, canRetry, validate }) {
+function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
   const [page, setPage] = useState(null);
   const [selection, setSelection] = useState('');
   const [retryError, setRetryError] = useState('');
   const [retrying, setRetrying] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   if (!scan) return <div className="empty"><Icon name="file" size={30} /><h3>No scan selected</h3><p>Upload a rate book or select a scan from history.</p></div>;
   const running = active.has(scan.status);
   const results = scan.results || [];
@@ -218,10 +275,34 @@ function ScanResult({ scan, reload, onRetry, canRetry, validate }) {
     }
   }
 
+  async function removeScan() {
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await api(`/scans/${scan.scan_id}`, { method: 'DELETE' });
+      onDelete(scan.scan_id);
+    } catch (error) {
+      setDeleteError(error.message);
+      setDeleting(false);
+    }
+  }
+
   return (
     <div className="scan-result">
       <div className="section-title"><h3>{scan.filename}</h3><Status value={scan.status}>{statuses[scan.status]}</Status></div>
       <p className="meta">{scan.model} · {new Date(scan.created_at).toLocaleString()}{scan.parent_scan_id && ' · Range retry'}</p>
+      {!running && !confirmDelete && <button type="button" className="text-button danger-text"
+        onClick={() => setConfirmDelete(true)}>Delete scan</button>}
+      {confirmDelete && <div className="delete-confirm">
+        <p>Delete this scan and its results, corrections, and approvals permanently?</p>
+        <div className="action-row">
+          <button type="button" className="danger-button" disabled={deleting}
+            onClick={() => { void removeScan(); }}>{deleting ? 'Deleting…' : 'Delete permanently'}</button>
+          <button type="button" className="secondary" disabled={deleting}
+            onClick={() => { setConfirmDelete(false); setDeleteError(''); }}>Cancel</button>
+        </div>
+        {deleteError && <p className="error" role="alert">{deleteError}</p>}
+      </div>}
       {running && <div className="scan-progress" role="status">
         <p>{scan.total ? `${scan.completed} of ${scan.total} mapped excerpts processed` : statuses[scan.status]}</p>
         <progress max={scan.total || 1} value={scan.total ? scan.completed : undefined} aria-label="Scan progress" />
@@ -258,7 +339,7 @@ function ScanResult({ scan, reload, onRetry, canRetry, validate }) {
               {schedules.map(item => <option key={item.key} value={item.key}>{item.schedule.schedule_name} · pp. {item.batch.page_start}–{item.batch.page_end}</option>)}
             </select>
           </label>
-          {current && <Schedule schedule={current.schedule} scanId={scan.scan_id} jump={setPage} reload={reload} />}
+          {current && <Schedule key={current.schedule.revision_id} schedule={current.schedule} scanId={scan.scan_id} jump={setPage} reload={reload} />}
         </section>
       </div>
       {scan.revision_history?.length > 0 && <details className="document-map">
@@ -273,9 +354,10 @@ function ScanResult({ scan, reload, onRetry, canRetry, validate }) {
   );
 }
 
-function App() {
+export function App() {
   const [model, setModel] = useState(null);
   const [history, setHistory] = useState([]);
+  const [historyVersion, refreshHistory] = useState(0);
   const [selected, setSelected] = useState(null);
   const [scan, setScan] = useState(null);
   const [file, setFile] = useState(null);
@@ -288,7 +370,7 @@ function App() {
   const [pulling, setPulling] = useState(false);
 
   usePoll(() => api('/model'), 'model', 2000, value => { setModel(value); setModelError(''); }, setModelError);
-  usePoll(() => api('/scans'), 'history', 3000, rows => {
+  usePoll(() => api('/scans'), historyVersion, 3000, rows => {
     setHistory(rows);
     setHistoryError('');
     setSelected(current => current ?? rows[0]?.scan_id ?? null);
@@ -379,6 +461,11 @@ function App() {
             <div className="section-title"><Icon name="file" /><h2>Scan results</h2></div>
             {resultError && <p className="error" role="alert">{resultError}</p>}
             {selected && !selectedScan && !resultError ? <p className="meta" role="status">Loading scan…</p> : <ScanResult key={selectedScan?.scan_id} scan={selectedScan} validate={validate}
+              onDelete={id => {
+                setHistory(rows => rows.filter(row => row.scan_id !== id));
+                setSelected(current => current === id ? null : current);
+                refreshHistory(version => version + 1);
+              }}
               canRetry={!scanRunning && model?.status === 'ready'} onRetry={setSelected}
               reload={async () => { setScan(await api(`/scans/${selected}`)); }} />}
           </section>
@@ -388,4 +475,5 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+const root = document.getElementById('root');
+if (root) createRoot(root).render(<App />);

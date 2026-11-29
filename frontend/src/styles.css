@@ -114,3 +114,14 @@ table caption { text-align: left; font-weight: 650; margin-bottom: 6px; }
   .comparison { grid-template-columns: 1fr; }
   .pdf-pane iframe { height: 55vh; }
 }
+
+.charge-editor, .delete-confirm { padding: 12px; margin-top: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.charge-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.charge-editor textarea { width: 100%; font: inherit; padding: 6px; border: 1px solid var(--line); border-radius: 5px; }
+.period-options { display: flex; flex-wrap: wrap; gap: 12px; border: 1px solid var(--line); }
+.period-options label { display: inline-flex; align-items: center; }
+.action-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.action-row .secondary { margin-top: 0; }
+.danger-text { color: #9e2927; margin-top: 8px; }
+.danger-button { background: #a32c2a; }
+.danger-button:hover:not(:disabled) { background: #861d1b; }

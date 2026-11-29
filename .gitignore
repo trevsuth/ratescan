@@ -16,3 +16,6 @@ frontend/dist/
 # Python coverage reports
 .coverage
 coverage.xml
+
+# Frontend test coverage
+frontend/coverage/

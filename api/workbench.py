@@ -9,13 +9,15 @@ import re
 from copy import deepcopy
 from io import BytesIO
 from pathlib import PurePath
-from uuid import uuid4
+from typing import Literal
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from gridfs import AsyncGridFSBucket, NoFile
-from pydantic import BaseModel, Field, FiniteFloat
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+from pymongo.errors import PyMongoError
 from pypdf.errors import PdfReadError
 
 from poc.poc_extract import (
@@ -433,7 +435,29 @@ def present_scan(scan, running_scan):
 async def get_scan(scan_id: str, request: Request):
     running_scan = request.app.state.workbench.running_scan
     scan = await scan_record(request.app.state.db, scan_id)
+    for path, schedule in scan_schedules(scan):
+        schedule.setdefault("revision_id", revision_key(scan_id, path, schedule))
     return present_scan(scan, running_scan)
+
+
+@router.delete("/scans/{scan_id}", status_code=204)
+async def delete_scan(scan_id: str, request: Request):
+    workbench = request.app.state.workbench
+    db = workbench.db
+    async with workbench.start_lock:
+        if workbench.running_scan == scan_id:
+            raise HTTPException(409, "Wait for the scan to finish before deleting it.")
+        scan = await scan_record(db, scan_id)
+        await db.scans.delete_one({"_id": scan_id})
+        source_id = scan.get("source_id")
+        if source_id:
+            try:
+                if not await db.scans.find_one({"source_id": source_id}, {"_id": 1}):
+                    await AsyncGridFSBucket(db).delete(source_id)
+            except NoFile:
+                pass
+            except PyMongoError:
+                log.exception("Could not clean up PDF for deleted scan %s", scan_id)
 
 
 @router.get("/scans")
@@ -562,17 +586,75 @@ class Review(BaseModel):
 
 
 class ChargeCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     index: int
-    value: FiniteFloat
+    type: str | None = Field(default=None, max_length=100)
+    value: FiniteFloat | None = None
+    unit: str | None = Field(default=None, max_length=100)
+    structure: str | None = Field(default=None, max_length=100)
+    phase: Literal[1, 3] | None = None
+    periods: list[str] | None = Field(default=None, max_length=100)
+    notes: str | None = Field(default=None, max_length=2000)
     reason: str = Field(min_length=1, max_length=500)
 
 
-def find_revision(record, revision_id):
-    for batch_index, batch in enumerate(record["results"]):
+def scan_schedules(record):
+    for batch_index, batch in enumerate(record.get("results", [])):
         for index, schedule in enumerate(batch.get("schedules", [])):
-            if schedule.get("revision_id") == revision_id:
-                return f"results.{batch_index}.schedules.{index}", schedule
+            yield f"results.{batch_index}.schedules.{index}", schedule
+
+
+def revision_key(scan_id, path, schedule):
+    return (
+        schedule.get("revision_id")
+        or uuid5(NAMESPACE_URL, f"ratescan:{scan_id}:{path}").hex
+    )
+
+
+def find_revision(record, revision_id):
+    for path, schedule in scan_schedules(record):
+        if revision_key(record["_id"], path, schedule) == revision_id:
+            return path, schedule
     raise HTTPException(404, "Schedule revision not found.")
+
+
+def change_charge(revised, change):
+    charge = revised["charges"][change.index]
+    updates = change.model_dump(exclude_unset=True, exclude={"index", "reason"})
+    if "type" in updates and not (updates["type"] or "").strip():
+        raise HTTPException(422, "Enter a charge type.")
+    applicability = charge.get("applicability") or {}
+    changed = []
+    for field, value in updates.items():
+        target = charge
+        path = field
+        if field in {"phase", "periods"}:
+            target = applicability
+            path = f"applicability.{field}"
+        if field == "periods":
+            value = list(dict.fromkeys(value or []))
+            names = {period["name"] for period in revised.get("periods", [])}
+            if set(value) - names:
+                raise HTTPException(422, "Select periods from this schedule.")
+        if target.get(field, [] if field == "periods" else None) != value:
+            target[field] = value
+            changed.append(path)
+    if not changed:
+        raise HTTPException(422, "Change at least one charge field.")
+    if applicability:
+        charge["applicability"] = applicability
+    roots = {f"charges[{change.index}].{field}" for field in changed}
+    revised["citations"] = [
+        cite
+        for cite in revised.get("citations", [])
+        if cite["field"] != f"charges[{change.index}]"
+        and not any(
+            cite["field"] == root or cite["field"].startswith((root + ".", root + "["))
+            for root in roots
+        )
+    ]
+    return changed
 
 
 @router.put("/scans/{scan_id}/revisions/{revision_id}/review")
@@ -580,11 +662,14 @@ async def review_schedule(
     scan_id: str, revision_id: str, review: Review, request: Request
 ):
     db = request.app.state.db
-    path, _ = find_revision(await scan_record(db, scan_id), revision_id)
+    path, original = find_revision(await scan_record(db, scan_id), revision_id)
     event = {"revision_id": revision_id, "approved": review.approved, "at": now_iso()}
     result = await db.scans.update_one(
-        {"_id": scan_id, f"{path}.revision_id": revision_id},
-        {"$set": {f"{path}.review": event}, "$push": {"review_history": event}},
+        {"_id": scan_id, f"{path}.revision_id": original.get("revision_id")},
+        {
+            "$set": {f"{path}.review": event, f"{path}.revision_id": revision_id},
+            "$push": {"review_history": event},
+        },
     )
     if not result.matched_count:
         raise HTTPException(409, "Schedule changed. Reload the scan.")
@@ -602,12 +687,7 @@ async def correct_charge(
     revised = deepcopy(original)
     revised.pop("review", None)
     revised["revision_id"] = uuid4().hex
-    revised["charges"][change.index]["value"] = change.value
-    revised["citations"] = [
-        cite
-        for cite in revised["citations"]
-        if cite["field"] != f"charges[{change.index}].value"
-    ]
+    changed = change_charge(revised, change)
     revised["validation"] = {
         "status": "skipped",
         "issues": ["Charge changed during manual review."],
@@ -615,15 +695,20 @@ async def correct_charge(
     revised["correction"] = {
         "previous_revision_id": revision_id,
         "reason": change.reason.strip(),
+        "charge_index": change.index,
+        "fields": changed,
         "at": now_iso(),
     }
     result = await db.scans.update_one(
         {
             "_id": scan_id,
-            f"{path}.revision_id": revision_id,
+            f"{path}.revision_id": original.get("revision_id"),
             f"{path}.review": original.get("review"),
         },
-        {"$set": {path: revised}, "$push": {"revision_history": original}},
+        {
+            "$set": {path: revised},
+            "$push": {"revision_history": {**original, "revision_id": revision_id}},
+        },
     )
     if not result.matched_count:
         raise HTTPException(409, "Schedule changed. Reload the scan.")
