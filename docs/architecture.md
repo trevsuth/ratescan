@@ -19,7 +19,11 @@ This document describes the **current architectural design** and the reasoning b
 Compose can start the API and MongoDB with `docker compose up --build -d api`.
 The API owns the HTTP contract and exposes liveness, MongoDB readiness, and a
 versioned read endpoint for document metadata. The POC writes the document records.
-Ollama and NATS are available in Compose. Extraction remains a CLI workflow.
+The React workbench routes API requests through its Compose frontend service. It
+can download the configured Ollama model, submit a PDF, poll progress, and read
+the results. The API runs one scan at a time in process and stores progress and
+output in MongoDB. A separate worker and JetStream delivery are part of the
+target architecture. The CLI extraction workflow is also available.
 
 ## Target Architecture
 

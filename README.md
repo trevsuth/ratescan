@@ -4,10 +4,12 @@ RateScan extracts **structured utility rate schedules** from **text-based PDF ta
 
 ## Status
 
-The FastAPI service exposes liveness, MongoDB readiness, and document metadata written by the extraction POC. The worker, job flow, and frontend are planned in [the architecture overview](docs/architecture.md).
+The FastAPI service exposes liveness, MongoDB readiness, and document metadata written by the extraction POC. The React workbench runs scans through the API. A separate worker and JetStream job flow are planned in [the architecture overview](docs/architecture.md).
 
 ## What’s Here
 
+- `frontend/`: React workbench for model setup, scans, and results.
+- `api/`: FastAPI service and local scan execution.
 - `poc/poc_extract.py`: End-to-end proof of concept that ingests a PDF, detects likely schedule pages, calls Ollama, validates output, and writes artifacts to MongoDB.
 - `scripts/ollama_generate.py`: Small CLI helper for calling Ollama’s `/api/generate` endpoint.
 - `docs/architecture.md`: The intended production architecture and data flow.
@@ -21,6 +23,22 @@ The FastAPI service exposes liveness, MongoDB readiness, and document metadata w
 - Ollama (via Docker) for local CPU inference
 - MongoDB (via Docker)
 - Optional but recommended: `uv` and `just`
+
+## Browser workbench
+
+Run `just up` and open [RateScan](http://localhost:3000). Download the default
+Ollama model from the workbench, choose a text-based tariff PDF, then select
+**Run scan**. Progress shows the candidate page batches processed. Scan history
+and results are saved in MongoDB, including charges, eligibility, citations, and
+any batch failures.
+
+The local stack runs one scan at a time. Uploads are limited to 30 MB and 500
+pages. Processing uses heuristic candidate detection and can miss or split
+schedules. Ollama runs locally in its own container. Set `OLLAMA_MODEL` in
+`.env` to change the configured model before running `just up`. Review extracted
+values against the PDF. If the API restarts during a scan, upload the PDF again
+to retry. The repository includes a sample rate book at
+`data/documents/LGE-Electric-Rates-010126.pdf`.
 
 ## Quick Start (POC)
 
@@ -81,6 +99,15 @@ To look up the sample document after running the POC, use the ID logged by the
 script, including its `sha256:` prefix. To run the API on the host against a
 running MongoDB instance, use `uv run --locked uvicorn api.main:app`. Set
 `MONGO_URI` to override the default `mongodb://localhost:27017/ratescan`.
+
+## Continuous integration
+
+GitHub Actions runs Python lint, formatting, and tests with coverage, builds the
+React frontend, validates Compose configuration, and reports high and critical
+Trivy findings for both application images. SonarQube Cloud analysis runs when
+`SONAR_ORGANIZATION` and `SONAR_PROJECT_KEY` are configured as repository
+variables and `SONAR_TOKEN` is configured as a repository secret. For eligible
+runs, the workflow sends Python coverage to SonarQube Cloud.
 
 ## Documentation
 

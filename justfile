@@ -7,7 +7,7 @@
 # Assumptions:
 # - Docker Compose v2: `docker compose ...`
 # - docker-compose.yaml is in repo root
-# - Services: mongo, nats, ollama, api
+# - Services: mongo, nats, ollama, api, frontend
 
 set dotenv-load := true
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
@@ -41,9 +41,9 @@ setup:
   {{compose}} up -d
   @echo "==> Done."
 
-# Start the stack in detached mode
+# Build and start the stack, then wait for API readiness
 up:
-  {{compose}} up -d
+  {{compose}} up --build --wait
 
 # Stop and remove containers (preserves volumes)
 down:

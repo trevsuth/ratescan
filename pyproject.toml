@@ -14,3 +14,13 @@ dependencies = [
     "pypdf>=6.6.2",
     "typer>=0.21.1",
 ]
+
+[dependency-groups]
+dev = [
+    "coverage>=7.17.5",
+    "ruff>=0.17.6",
+]
+
+[tool.coverage.run]
+source = ["api", "poc"]
+relative_files = true

@@ -8,3 +8,11 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Frontend build output
+frontend/node_modules/
+frontend/dist/
+
+# Python coverage reports
+.coverage
+coverage.xml
