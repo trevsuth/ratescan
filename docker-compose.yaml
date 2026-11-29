@@ -15,19 +15,6 @@ services:
     volumes:
       - ollama_data:/root/.ollama
 
-  nats:
-    image: nats:2.10
-    container_name: ratescan-nats
-    ports:
-      - "4222:4222" # client
-      - "8222:8222" # monitoring
-    command: >
-      -js
-      -sd /data
-      -m 8222
-    volumes:
-      - nats_data:/data
-
   api:
     build:
       context: .
@@ -57,4 +44,3 @@ services:
 volumes:
   mongo_data:
   ollama_data:
-  nats_data:

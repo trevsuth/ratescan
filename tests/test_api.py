@@ -34,7 +34,7 @@ class ApiTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/readyz")).json(), {"status": "ready"})
         self.db.command.assert_awaited_once_with("ping")
 
-    async def test_reads_document_metadata_written_by_poc(self):
+    async def test_reads_document_metadata(self):
         self.db.documents.find_one.return_value = {
             "doc_id": "sha256:example",
             "ingested_at": "2026-02-06T12:00:00+00:00",

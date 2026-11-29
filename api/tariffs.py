@@ -3,7 +3,7 @@
 import json
 import re
 
-from poc.poc_extract import (
+from api.extraction import (
     Charge,
     ChargeApplicability,
     Citation,

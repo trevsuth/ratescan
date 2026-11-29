@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from api.workbench import ACTIVE, read_upload, upload_filename
-from poc.poc_extract import now_iso
+from api.extraction import now_iso
 
 router = APIRouter(prefix="/v1")
 log = logging.getLogger(__name__)

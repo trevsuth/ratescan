@@ -8,11 +8,9 @@ dependencies = [
     "fastapi",
     "uvicorn",
     "httpx>=0.28.1",
-    "loguru>=0.7.3",
     "pydantic>=2.12.5",
     "pymongo>=4.16.0",
     "pypdf>=6.6.2",
-    "typer>=0.21.1",
 ]
 
 [dependency-groups]
@@ -22,7 +20,7 @@ dev = [
 ]
 
 [tool.coverage.run]
-source = ["api", "poc", "scripts"]
+source = ["api"]
 branch = true
 relative_files = true
 
