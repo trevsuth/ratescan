@@ -5,24 +5,34 @@ import hashlib
 import json
 import logging
 import os
+import re
+from copy import deepcopy
 from io import BytesIO
 from pathlib import PurePath
 from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from gridfs import AsyncGridFSBucket, NoFile
+from pydantic import BaseModel, Field, FiniteFloat
 from pypdf.errors import PdfReadError
 
 from poc.poc_extract import (
     PROMPT_VERSION,
     ExtractionPayload,
     build_prompt,
-    cluster_ranges,
     collapse_ws,
-    expand_ranges,
     now_iso,
     read_pdf_pages,
-    score_pages,
+)
+
+from api.tariffs import (
+    document_map,
+    extraction_ranges,
+    assemble_schedules,
+    code_key,
+    validate_schedule,
 )
 
 router = APIRouter(prefix="/v1")
@@ -32,8 +42,7 @@ if ":" not in MODEL.rsplit("/", 1)[-1]:
     MODEL += ":latest"
 MAX_UPLOAD = 30 * 1024 * 1024
 MAX_PAGES = 500
-PAGES_PER_BATCH = 3
-ACTIVE = {"queued", "reading", "extracting"}
+ACTIVE = {"queued", "reading", "mapping", "extracting"}
 
 
 class Workbench:
@@ -95,45 +104,146 @@ class Workbench:
     async def update_scan(self, scan_id, **fields):
         await self.db.scans.update_one({"_id": scan_id}, {"$set": fields})
 
-    async def scan(self, scan_id, pdf):
+    async def scan(self, scan_id, pdf, validate=True, target=None):
         try:
             await self.update_scan(scan_id, status="reading")
             pages = await asyncio.to_thread(
-                read_pdf_pages, BytesIO(pdf), max_pages=MAX_PAGES
+                read_pdf_pages,
+                BytesIO(pdf),
+                max_pages=MAX_PAGES,
+                page_range=(target["page_start"], target["page_end"])
+                if target
+                else None,
             )
             del pdf
             if not any(page.strip() for page in pages):
                 raise ValueError(
                     "The PDF has no readable text. Upload a text-based PDF."
                 )
-            batches = candidate_batches(pages)
+            await self.update_scan(scan_id, status="mapping")
+            mapping = [target] if target else document_map(pages)
+            batches = list(extraction_ranges(pages, mapping))
+            await self.update_scan(
+                scan_id,
+                status="extracting",
+                total=len(batches),
+                document_map=mapping,
+                page_count=len(pages),
+            )
+            if validate:
+                unresolved = [
+                    f"Pages {section['page_start']}–{section['page_end']}: "
+                    + section.get("boundary_note", "No confirmed schedule boundaries.")
+                    for section in mapping
+                    if section["kind"] == "unresolved"
+                ]
+                await self.update_scan(
+                    scan_id,
+                    coverage_validation={
+                        "status": "issues" if unresolved else "passed",
+                        "issues": unresolved,
+                    },
+                )
             if not batches:
-                raise ValueError("No candidate rate schedules were found in this PDF.")
-            await self.update_scan(scan_id, status="extracting", total=len(batches))
+                await self.update_scan(
+                    scan_id, status="completed", finished_at=now_iso()
+                )
+                return
             failures = 0
-            for index, (start, end) in enumerate(batches, 1):
-                progress = {"page_start": start + 1, "page_end": end + 1}
-                await self.update_scan(scan_id, **progress)
-                try:
-                    schedules = await self.extract(pages, start, end)
-                    progress["schedules"] = schedules
-                except (httpx.HTTPError, ValueError, KeyError):
-                    log.exception(
-                        "Extraction failed for scan %s, pages %d–%d",
-                        scan_id,
-                        start + 1,
-                        end + 1,
+            completed = 0
+            usable_sections = 0
+            for section in mapping:
+                fragments = []
+                errors = []
+                for start, end in extraction_ranges(pages, [section]):
+                    await self.update_scan(
+                        scan_id, page_start=start + 1, page_end=end + 1
                     )
-                    progress["error"] = "Ollama could not extract this page range."
+                    try:
+                        fragments.extend(
+                            await self.extract(
+                                pages,
+                                start,
+                                end,
+                                code=section["code"]
+                                if section["kind"] == "schedule"
+                                else None,
+                            )
+                        )
+                    except (httpx.HTTPError, ValueError, KeyError):
+                        log.exception(
+                            "Extraction failed for scan %s, pages %d–%d",
+                            scan_id,
+                            start + 1,
+                            end + 1,
+                        )
+                        errors.append(
+                            f"Ollama could not extract pages {start + 1}–{end + 1}."
+                        )
+                        failures += 1
+                    completed += 1
+                    await self.update_scan(scan_id, completed=completed)
+                if section["kind"] == "non_schedule":
+                    continue
+                start, end = section["page_start"] - 1, section["page_end"] - 1
+                schedules = assemble_schedules(fragments, section, pages)
+                if not schedules and section["kind"] == "schedule" and not errors:
+                    errors.append("No schedule was returned for this mapped range.")
                     failures += 1
+                if schedules or not errors:
+                    usable_sections += 1
+                result = {
+                    "page_start": start + 1,
+                    "page_end": end + 1,
+                    "schedules": [],
+                }
+                for schedule in schedules:
+                    checks = (
+                        validate_schedule(
+                            schedule,
+                            pages,
+                            start,
+                            end,
+                            reconcile_rows=len(schedules) == 1
+                            or (
+                                section["kind"] == "schedule"
+                                and code_key(schedule.get("schedule_code"))
+                                == code_key(section["code"])
+                            ),
+                        )
+                        if validate
+                        else {
+                            "status": "skipped",
+                            "issues": [],
+                        }
+                    )
+                    if validate:
+                        checks["issues"].extend(errors)
+                        if (
+                            section["kind"] == "schedule"
+                            and schedule.get("schedule_code")
+                            and code_key(schedule["schedule_code"])
+                            != code_key(section["code"])
+                        ):
+                            checks["issues"].append(
+                                "Extracted schedule code differs from the map."
+                            )
+                        if checks["issues"]:
+                            checks["status"] = "issues"
+                    result["schedules"].append(
+                        {
+                            **schedule,
+                            "revision_id": uuid4().hex,
+                            "validation": checks,
+                        }
+                    )
+                if errors:
+                    result["error"] = " ".join(errors)
                 await self.db.scans.update_one(
-                    {"_id": scan_id},
-                    {"$set": {"completed": index}, "$push": {"results": progress}},
+                    {"_id": scan_id}, {"$push": {"results": result}}
                 )
-            if failures == len(batches):
-                raise ValueError(
-                    "Every extraction batch failed. Check Ollama and try again."
-                )
+            if failures and not usable_sections:
+                raise ValueError("Every extraction excerpt failed.")
             await self.update_scan(
                 scan_id,
                 status="partial" if failures else "completed",
@@ -160,17 +270,26 @@ class Workbench:
                 finished_at=now_iso(),
             )
 
-    async def extract(self, pages, start, end):
+    async def extract(self, pages, start, end, *, code=None):
         excerpt = collapse_ws(
             "\n".join(
                 f"--- PAGE {i + 1} ---\n{pages[i]}" for i in range(start, end + 1)
             )
         )
+        prompt = build_prompt(excerpt, allow_empty=True)
+        if code:
+            prompt = (
+                f"The document map expects schedule {code} on these pages. "
+                "If a page continues that schedule, return its charges or period definitions "
+                "even when the heading and prices appear on different pages. Use the expected "
+                "schedule code for its fragments. Do not attribute a distinct schedule to it.\n"
+                + prompt
+            )
         response = await self.ollama.post(
             "/api/generate",
             json={
                 "model": MODEL,
-                "prompt": build_prompt(excerpt, allow_empty=True),
+                "prompt": prompt,
                 "format": ExtractionPayload.model_json_schema(),
                 "stream": False,
                 "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 2400},
@@ -185,15 +304,35 @@ class Workbench:
         return [item.model_dump() for item in payload.schedules]
 
 
-def candidate_batches(pages):
-    ranges = expand_ranges(cluster_ranges(score_pages(pages)), len(pages))
-    batches = []
-    next_page = 0
-    for start, end in ranges:
-        for offset in range(max(start, next_page), end + 1, PAGES_PER_BATCH):
-            batches.append((offset, min(offset + PAGES_PER_BATCH - 1, end)))
-        next_page = end + 1
-    return batches
+async def save_pdf(db, scan_id, pdf):
+    await AsyncGridFSBucket(db).upload_from_stream_with_id(scan_id, "tariff.pdf", pdf)
+
+
+async def open_pdf(db, source_id):
+    try:
+        return await AsyncGridFSBucket(db).open_download_stream(source_id)
+    except NoFile as exc:
+        raise HTTPException(404, "Original PDF is unavailable for this scan.") from exc
+
+
+async def load_pdf(db, source_id):
+    stream = await open_pdf(db, source_id)
+    async with stream:
+        return await stream.read()
+
+
+async def scan_record(db, scan_id):
+    record = await db.scans.find_one({"_id": scan_id})
+    if record is None:
+        raise HTTPException(404, "Scan not found.")
+    return record
+
+
+def launch_scan(workbench, scan_id, pdf, validate, target=None):
+    workbench.scan_id = scan_id
+    workbench.scan_task = asyncio.create_task(
+        workbench.scan(scan_id, pdf, validate, target)
+    )
 
 
 @router.get("/model")
@@ -228,7 +367,7 @@ async def start_pull(request: Request):
 
 
 @router.post("/scans", status_code=202)
-async def start_scan(request: Request):
+async def start_scan(request: Request, validate: bool = True):
     if request.headers.get("content-type", "").split(";")[0] != "application/pdf":
         raise HTTPException(415, "Upload a PDF file.")
     workbench = request.app.state.workbench
@@ -259,6 +398,7 @@ async def start_scan(request: Request):
             {"$setOnInsert": {"doc_id": doc_id, "ingested_at": now_iso()}},
             upsert=True,
         )
+        await save_pdf(workbench.db, scan_id, bytes(pdf))
         await workbench.db.scans.insert_one(
             {
                 "_id": scan_id,
@@ -267,7 +407,9 @@ async def start_scan(request: Request):
                     request.query_params.get("filename", "Tariff.pdf")
                 ).name[:255],
                 "model": MODEL,
-                "prompt_version": f"{PROMPT_VERSION}+workbench_v1",
+                "prompt_version": f"{PROMPT_VERSION}+workbench_v3",
+                "source_id": scan_id,
+                "validation_enabled": validate,
                 "created_at": now_iso(),
                 "status": "queued",
                 "total": 0,
@@ -275,8 +417,7 @@ async def start_scan(request: Request):
                 "results": [],
             }
         )
-        workbench.scan_id = scan_id
-        workbench.scan_task = asyncio.create_task(workbench.scan(scan_id, pdf))
+        launch_scan(workbench, scan_id, pdf, validate)
         return {"scan_id": scan_id}
 
 
@@ -291,15 +432,199 @@ def present_scan(scan, running_scan):
 @router.get("/scans/{scan_id}")
 async def get_scan(scan_id: str, request: Request):
     running_scan = request.app.state.workbench.running_scan
-    scan = await request.app.state.db.scans.find_one({"_id": scan_id})
-    if scan is None:
-        raise HTTPException(404, "Scan not found.")
+    scan = await scan_record(request.app.state.db, scan_id)
     return present_scan(scan, running_scan)
 
 
 @router.get("/scans")
 async def list_scans(request: Request):
     running_scan = request.app.state.workbench.running_scan
-    cursor = request.app.state.db.scans.find({}, {"results": 0}).sort("created_at", -1)
+    cursor = request.app.state.db.scans.find(
+        {},
+        {"results": 0, "document_map": 0, "revision_history": 0, "review_history": 0},
+    ).sort("created_at", -1)
     scans = await cursor.to_list(30)
     return [present_scan(scan, running_scan) for scan in scans]
+
+
+def pdf_range(value, size):
+    if value is None:
+        return 0, size - 1
+    match = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})", value)
+    if match and any(match.groups()):
+        first, last = match.groups()
+        start = int(first) if first else max(0, size - int(last))
+        end = min(int(last), size - 1) if first and last else size - 1
+        if start <= end:
+            return start, end
+    raise HTTPException(
+        416,
+        "PDF byte range is not satisfiable.",
+        headers={
+            "Content-Range": f"bytes */{size}",
+        },
+    )
+
+
+async def pdf_chunks(stream, start, end):
+    async with stream:
+        await stream.seek(start)
+        remaining = end - start + 1
+        while remaining:
+            chunk = await stream.read(min(remaining, 256 * 1024))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+@router.get("/scans/{scan_id}/pdf")
+async def get_pdf(scan_id: str, request: Request):
+    db = request.app.state.db
+    record = await scan_record(db, scan_id)
+    stream = await open_pdf(db, record.get("source_id", scan_id))
+    byte_range = request.headers.get("range")
+    size = stream.length
+    try:
+        start, end = pdf_range(byte_range, size)
+    except HTTPException:
+        await stream.close()
+        raise
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'inline; filename="tariff.pdf"',
+        "Content-Length": str(end - start + 1),
+        "X-Content-Type-Options": "nosniff",
+    }
+    if byte_range:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(
+        pdf_chunks(stream, start, end),
+        media_type="application/pdf",
+        status_code=206 if byte_range else 200,
+        headers=headers,
+    )
+
+
+@router.post("/scans/{scan_id}/retry", status_code=202)
+async def retry_schedule(
+    scan_id: str, page_start: int, request: Request, validate: bool = True
+):
+    if request.headers.get("content-type", "").split(";")[0] != "application/json":
+        raise HTTPException(415, "Expected a JSON request.")
+    workbench = request.app.state.workbench
+    async with workbench.start_lock:
+        if workbench.running_scan:
+            raise HTTPException(409, "A scan is already running.")
+        original = await scan_record(workbench.db, scan_id)
+        target = next(
+            (
+                item
+                for item in original.get("document_map", [])
+                if item["page_start"] == page_start and item["kind"] != "non_schedule"
+            ),
+            None,
+        )
+        if target is None:
+            raise HTTPException(404, "Mapped range not found.")
+        try:
+            ready = await workbench.model_ready()
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise HTTPException(503, "Could not connect to Ollama.") from exc
+        if not ready:
+            raise HTTPException(409, "Download the model before starting a scan.")
+        source_id = original.get("source_id", scan_id)
+        pdf = await load_pdf(workbench.db, source_id)
+        retry_id = uuid4().hex
+        await workbench.db.scans.insert_one(
+            {
+                "_id": retry_id,
+                "parent_scan_id": scan_id,
+                "source_id": source_id,
+                "doc_id": original["doc_id"],
+                "filename": original["filename"],
+                "model": MODEL,
+                "prompt_version": f"{PROMPT_VERSION}+workbench_v3",
+                "validation_enabled": validate,
+                "created_at": now_iso(),
+                "status": "queued",
+                "total": 0,
+                "completed": 0,
+                "results": [],
+            }
+        )
+        launch_scan(workbench, retry_id, pdf, validate, target)
+        return {"scan_id": retry_id}
+
+
+class Review(BaseModel):
+    approved: bool
+
+
+class ChargeCorrection(BaseModel):
+    index: int
+    value: FiniteFloat
+    reason: str = Field(min_length=1, max_length=500)
+
+
+def find_revision(record, revision_id):
+    for batch_index, batch in enumerate(record["results"]):
+        for index, schedule in enumerate(batch.get("schedules", [])):
+            if schedule.get("revision_id") == revision_id:
+                return f"results.{batch_index}.schedules.{index}", schedule
+    raise HTTPException(404, "Schedule revision not found.")
+
+
+@router.put("/scans/{scan_id}/revisions/{revision_id}/review")
+async def review_schedule(
+    scan_id: str, revision_id: str, review: Review, request: Request
+):
+    db = request.app.state.db
+    path, _ = find_revision(await scan_record(db, scan_id), revision_id)
+    event = {"revision_id": revision_id, "approved": review.approved, "at": now_iso()}
+    result = await db.scans.update_one(
+        {"_id": scan_id, f"{path}.revision_id": revision_id},
+        {"$set": {f"{path}.review": event}, "$push": {"review_history": event}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "Schedule changed. Reload the scan.")
+    return event
+
+
+@router.post("/scans/{scan_id}/revisions/{revision_id}/correct")
+async def correct_charge(
+    scan_id: str, revision_id: str, change: ChargeCorrection, request: Request
+):
+    db = request.app.state.db
+    path, original = find_revision(await scan_record(db, scan_id), revision_id)
+    if not 0 <= change.index < len(original["charges"]) or not change.reason.strip():
+        raise HTTPException(422, "Select a charge and supply a correction reason.")
+    revised = deepcopy(original)
+    revised.pop("review", None)
+    revised["revision_id"] = uuid4().hex
+    revised["charges"][change.index]["value"] = change.value
+    revised["citations"] = [
+        cite
+        for cite in revised["citations"]
+        if cite["field"] != f"charges[{change.index}].value"
+    ]
+    revised["validation"] = {
+        "status": "skipped",
+        "issues": ["Charge changed during manual review."],
+    }
+    revised["correction"] = {
+        "previous_revision_id": revision_id,
+        "reason": change.reason.strip(),
+        "at": now_iso(),
+    }
+    result = await db.scans.update_one(
+        {
+            "_id": scan_id,
+            f"{path}.revision_id": revision_id,
+            f"{path}.review": original.get("review"),
+        },
+        {"$set": {path: revised}, "$push": {"revision_history": original}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "Schedule changed. Reload the scan.")
+    return revised

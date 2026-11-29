@@ -28,13 +28,24 @@ The FastAPI service exposes liveness, MongoDB readiness, and document metadata w
 
 Run `just up` and open [RateScan](http://localhost:3000). Download the default
 Ollama model from the workbench, choose a text-based tariff PDF, then select
-**Run scan**. Progress shows the candidate page batches processed. Scan history
-and results are saved in MongoDB, including charges, eligibility, citations, and
-any batch failures.
+**Run scan**. RateScan first maps the PDF, then extracts rates from mapped
+schedules and unresolved pages. The map matches index entries to printed sheet
+numbers when possible and records disagreements with page headings. It accounts
+for every page and highlights
+ranges without confirmed boundaries. Automated validation is on by default and
+can be disabled for a scan. It checks cited amounts and compares recognized rate
+rows and time windows with the assembled schedule.
+
+Review the saved PDF and extracted schedule side by side. Select a citation to
+jump to its source page. Approving a schedule records the approval on that exact
+revision. Correcting an amount keeps the earlier revision and requires a new
+approval. You can retry an individual mapped range from the document map.
+MongoDB retains the source PDF, results, validation findings, and review history
+for new scans. Older scans remain readable and may lack a stored PDF.
 
 The local stack runs one scan at a time. Uploads are limited to 30 MB and 500
-pages. Processing uses heuristic candidate detection and can miss or split
-schedules. Ollama runs locally in its own container. Set `OLLAMA_MODEL` in
+pages. Schedule boundaries are heuristic. Long mapped schedules may be extracted in
+multiple excerpts, then assembled into a schedule for validation and review. Ollama runs locally in its own container. Set `OLLAMA_MODEL` in
 `.env` to change the configured model before running `just up`. Review extracted
 values against the PDF. If the API restarts during a scan, upload the PDF again
 to retry. The repository includes a sample rate book at

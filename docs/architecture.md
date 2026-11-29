@@ -22,7 +22,14 @@ versioned read endpoint for document metadata. The POC writes the document recor
 The React workbench routes API requests through its Compose frontend service. It
 can download the configured Ollama model, submit a PDF, poll progress, and read
 the results. The API runs one scan at a time in process and stores progress and
-output in MongoDB. A separate worker and JetStream delivery are part of the
+output in MongoDB. The pre-scan map records schedule ranges and unresolved
+pages before extraction, using index entries, printed sheet numbers, and page
+headings. Extraction excerpts are assembled by schedule before validation.
+Recognized source rows are reconciled with the assembled charges and periods. Source PDFs are retained in GridFS for page-linked
+review and single-range retries. Review history is attached to schedule
+revisions, and manual amount corrections create a new revision. The automated
+evidence checks can be enabled per scan and are separate from review approval.
+A separate worker and JetStream delivery are part of the
 target architecture. The CLI extraction workflow is also available.
 
 ## Target Architecture
