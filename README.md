@@ -38,8 +38,12 @@ rows and time windows with the assembled schedule.
 
 Review the saved PDF and extracted schedule side by side. Select a citation to
 jump to its source page. Approving a schedule records the approval on that exact
-revision. Correcting an amount keeps the earlier revision and requires a new
-approval. You can retry an individual mapped range from the document map.
+revision. Use **Edit** on a charge row to change its type, amount, unit,
+structure, phase, applicable periods, or notes. Saving a correction keeps the
+earlier revision and requires a new approval. You can retry an individual mapped
+range from the document map. Use **Delete scan** on a finished scan to permanently
+remove its results and review history. A source PDF shared with another scan is
+retained until its last scan is deleted.
 MongoDB retains the source PDF, results, validation findings, and review history
 for new scans. Older scans remain readable and may lack a stored PDF.
 
