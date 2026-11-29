@@ -1,46 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
+import { api, usePoll } from './api.js';
+import { Benchmark } from './benchmark.jsx';
 
 const active = new Set(['queued', 'reading', 'mapping', 'extracting']);
 const statuses = {
   queued: 'Queued', reading: 'Reading PDF', mapping: 'Mapping schedules', extracting: 'Extracting',
-  completed: 'Complete', partial: 'Completed with issues', failed: 'Failed',
+  completed: 'Complete', stopped: 'Stopped', partial: 'Completed with issues', failed: 'Failed',
 };
 const modelLabels = {
   ready: 'Ready', missing: 'Download required', pulling: 'Downloading',
   failed: 'Download failed', unavailable: 'Offline',
 };
-
-async function api(path, options) {
-  const response = await fetch('/api/v1' + path, options);
-  const data = await response.json().catch(() => null);
-  if (response.status === 413) throw new Error('PDFs must be 30 MB or smaller.');
-  if (!response.ok) {
-    const detail = Array.isArray(data?.detail) ? data.detail.map(issue => issue.msg).join(' ') : data?.detail;
-    throw new Error(detail || 'RateScan could not reach the API.');
-  }
-  return data;
-}
-
-function usePoll(load, key, interval, onData, onError) {
-  useEffect(() => {
-    let cancelled = false;
-    let timer;
-    async function poll() {
-      try {
-        const value = await load();
-        if (!cancelled) onData(value);
-      } catch (error) {
-        if (!cancelled) onError(error.message);
-      } finally {
-        if (!cancelled && interval) timer = setTimeout(() => { void poll(); }, interval);
-      }
-    }
-    if (key != null) void poll();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [key, interval]);
-}
 
 function Icon({ name, size = 22 }) {
   const paths = {
@@ -249,6 +221,8 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState('');
   if (!scan) return <div className="empty"><Icon name="file" size={30} /><h3>No scan selected</h3><p>Upload a rate book or select a scan from history.</p></div>;
   const running = active.has(scan.status);
   const results = scan.results || [];
@@ -272,6 +246,19 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
       setRetryError(error.message);
     } finally {
       setRetrying(false);
+    }
+  }
+
+  async function stopScan() {
+    setStopping(true);
+    setStopError('');
+    try {
+      await api(`/scans/${scan.scan_id}/stop`, { method: 'POST' });
+      await reload();
+    } catch (error) {
+      setStopError(error.message);
+    } finally {
+      setStopping(false);
     }
   }
 
@@ -303,8 +290,12 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
         </div>
         {deleteError && <p className="error" role="alert">{deleteError}</p>}
       </div>}
+      {stopError && <p className="error" role="alert">{stopError}</p>}
+      {scan.status === 'stopped' && <p>Scan stopped. Completed schedule results are available below.</p>}
       {running && <div className="scan-progress" role="status">
         <p>{scan.total ? `${scan.completed} of ${scan.total} mapped excerpts processed` : statuses[scan.status]}</p>
+        <button type="button" className="secondary" disabled={stopping}
+          onClick={() => { void stopScan(); }}>{stopping ? 'Stopping…' : 'Stop scan'}</button>
         <progress max={scan.total || 1} value={scan.total ? scan.completed : undefined} aria-label="Scan progress" />
         {scan.page_start && <p className="meta">Processing PDF pages {scan.page_start}–{scan.page_end}</p>}
       </div>}
@@ -330,7 +321,18 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
       <div className="comparison">
         <section className="pdf-pane">
           <div className="section-title"><h3>Source PDF</h3>{scan.source_id && <a href={pdf} target="_blank" rel="noreferrer">Open PDF</a>}</div>
-          {scan.source_id ? <iframe key={pdf} src={pdf} title={`Source PDF at page ${pdfPage}`} /> : <p className="meta">The original PDF was not retained for this scan.</p>}
+          {scan.source_id ? <>
+            <form className="pdf-page-controls" onSubmit={event => {
+              event.preventDefault();
+              const value = new FormData(event.currentTarget).get('page');
+              setPage(Number(value));
+            }}>
+              <label>PDF page <input key={pdfPage} type="number" name="page" min={1} max={scan.page_count} step={1} defaultValue={pdfPage} required /></label>
+              {scan.page_count && <span className="meta">of {scan.page_count}</span>}
+              <button type="submit" className="secondary">Go to page</button>
+            </form>
+            <iframe key={pdf} src={pdf} title={`Source PDF at page ${pdfPage}`} />
+          </> : <p className="meta">The original PDF was not retained for this scan.</p>}
         </section>
         <section className="parsed-pane">
           <label className="schedule-selector">Parsed schedule
@@ -356,6 +358,7 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
 
 export function App() {
   const [model, setModel] = useState(null);
+  const [tab, setTab] = useState('scan');
   const [history, setHistory] = useState([]);
   const [historyVersion, refreshHistory] = useState(0);
   const [selected, setSelected] = useState(null);
@@ -425,6 +428,11 @@ export function App() {
     <>
       <header><div className="shell header-inner"><span className="brand-mark"><Icon name="mark" /></span><span className="brand">RateScan</span><span className="header-note">Utility tariff workbench</span></div></header>
       <main className="shell">
+        <nav className="workbench-tabs" aria-label="Workbench">
+          <button type="button" aria-current={tab === 'scan' ? 'page' : undefined} onClick={() => setTab('scan')}>Scans</button>
+          <button type="button" aria-current={tab === 'models' ? 'page' : undefined} onClick={() => setTab('models')}>Model comparison</button>
+        </nav>
+        {tab === 'models' ? <Benchmark scanRunning={scanRunning} /> : <>
         <div className="intro"><h1>Rate book scanner</h1><p>Extract utility rates from a tariff PDF and review the charges and source citations.</p></div>
         <div className="setup-grid">
           <section className="panel setup">
@@ -440,7 +448,7 @@ export function App() {
             <form onSubmit={submit}>
               <label className="file-picker"><Icon name="file" size={18} /><span>{file?.name || 'Choose a PDF'}</span><input aria-label="Choose a rate book PDF" type="file" accept=".pdf,application/pdf" onChange={chooseFile} /></label>
               <label className="validation-option"><input type="checkbox" checked={validate} onChange={event => setValidate(event.target.checked)} /> Validate extraction</label>
-              <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || model?.status !== 'ready' || scanRunning || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : 'Run scan'}</button></div>
+              <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || model?.status !== 'ready' || scanRunning || model?.comparing || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : model?.comparing ? 'Comparison running' : 'Run scan'}</button></div>
             </form>
             {scanError && <p className="error" role="alert">{scanError}</p>}
           </section>
@@ -466,10 +474,11 @@ export function App() {
                 setSelected(current => current === id ? null : current);
                 refreshHistory(version => version + 1);
               }}
-              canRetry={!scanRunning && model?.status === 'ready'} onRetry={setSelected}
+              canRetry={!scanRunning && !model?.comparing && model?.status === 'ready'} onRetry={setSelected}
               reload={async () => { setScan(await api(`/scans/${selected}`)); }} />}
           </section>
         </div>
+        </>}
       </main>
     </>
   );

@@ -125,3 +125,18 @@ table caption { text-align: left; font-weight: 650; margin-bottom: 6px; }
 .danger-text { color: #9e2927; margin-top: 8px; }
 .danger-button { background: #a32c2a; }
 .danger-button:hover:not(:disabled) { background: #861d1b; }
+
+.workbench-tabs { display: flex; gap: 8px; margin-bottom: 25px; border-bottom: 1px solid var(--line); padding-bottom: 9px; }
+.workbench-tabs button { background: white; color: var(--navy); }
+.workbench-tabs button:hover, .workbench-tabs button[aria-current] { background: var(--soft); color: var(--blue); border-color: #b4c7f5; }
+.model-options { display: grid; gap: 7px; margin-block: 12px; border: 1px solid var(--line); border-radius: 7px; }
+.download-row { display: flex; align-items: end; gap: 9px; flex-wrap: wrap; }
+.download-row label, .comparison-results label { display: grid; gap: 5px; }
+.download-row input, .comparison-results select { font: inherit; padding: 7px; border: 1px solid var(--line); border-radius: 6px; }
+.comparison-results { margin-top: 18px; }
+.comparison-results label { margin-top: 10px; max-width: 100%; }
+.comparison-results details, .comparison-results p, .setup-grid form > p { margin-top: 10px; }
+
+.pdf-page-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 9px; }
+.pdf-page-controls input { width: 5rem; padding: 6px; font: inherit; border: 1px solid var(--line); border-radius: 5px; }
+.pdf-page-controls .secondary { margin-top: 0; }

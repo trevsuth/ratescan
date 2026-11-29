@@ -9,6 +9,7 @@ import re
 from copy import deepcopy
 from io import BytesIO
 from pathlib import PurePath
+from time import perf_counter
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -54,8 +55,11 @@ class Workbench:
         self.pull_task = None
         self.scan_task = None
         self.pull_state = {"status": "idle"}
+        self.pull_name = None
         self.start_lock = asyncio.Lock()
         self.scan_id = None
+        self.stop_requested = False
+        self.job_kind = None
 
     @property
     def running_scan(self):
@@ -69,15 +73,38 @@ class Workbench:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def model_ready(self):
+    async def installed_models(self):
         response = await self.ollama.get("/api/tags", timeout=5)
         response.raise_for_status()
-        return any(MODEL == row.get("name") for row in response.json()["models"])
+        return [row["name"] for row in response.json()["models"]]
 
-    async def pull_model(self):
+    async def model_ready(self):
+        return MODEL in await self.installed_models()
+
+    async def stop(self):
+        self.stop_requested = True
+        self.scan_task.cancel()
+        await asyncio.gather(self.scan_task, return_exceptions=True)
+
+    def launch(self, job_id, job, *, kind="scan"):
+        self.scan_id = job_id
+        self.job_kind = kind
+        self.stop_requested = False
+        self.scan_task = asyncio.create_task(job)
+
+    @property
+    def pulling(self):
+        return self.pull_task is not None and not self.pull_task.done()
+
+    def launch_pull(self, model):
+        self.pull_name = model
+        self.pull_state = {"status": "pulling", "message": "Starting download"}
+        self.pull_task = asyncio.create_task(self.pull_model(model))
+
+    async def pull_model(self, model=MODEL):
         try:
             async with self.ollama.stream(
-                "POST", "/api/pull", json={"model": MODEL, "stream": True}, timeout=120
+                "POST", "/api/pull", json={"model": model, "stream": True}, timeout=120
             ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -106,7 +133,18 @@ class Workbench:
     async def update_scan(self, scan_id, **fields):
         await self.db.scans.update_one({"_id": scan_id}, {"$set": fields})
 
-    async def scan(self, scan_id, pdf, validate=True, target=None):
+    async def scan(self, scan_id, pdf, validate=True, target=None, *, model=MODEL):
+        started = perf_counter()
+
+        async def finish(status, **fields):
+            await self.update_scan(
+                scan_id,
+                status=status,
+                finished_at=now_iso(),
+                elapsed_seconds=round(perf_counter() - started, 3),
+                **fields,
+            )
+
         try:
             await self.update_scan(scan_id, status="reading")
             pages = await asyncio.to_thread(
@@ -147,9 +185,7 @@ class Workbench:
                     },
                 )
             if not batches:
-                await self.update_scan(
-                    scan_id, status="completed", finished_at=now_iso()
-                )
+                await finish("completed")
                 return
             failures = 0
             completed = 0
@@ -167,6 +203,7 @@ class Workbench:
                                 pages,
                                 start,
                                 end,
+                                model=model,
                                 code=section["code"]
                                 if section["kind"] == "schedule"
                                 else None,
@@ -241,38 +278,26 @@ class Workbench:
                     )
                 if errors:
                     result["error"] = " ".join(errors)
+                    result["errors"] = errors
                 await self.db.scans.update_one(
                     {"_id": scan_id}, {"$push": {"results": result}}
                 )
             if failures and not usable_sections:
                 raise ValueError("Every extraction excerpt failed.")
-            await self.update_scan(
-                scan_id,
-                status="partial" if failures else "completed",
-                finished_at=now_iso(),
-            )
+            await finish("partial" if failures else "completed")
         except (PdfReadError, ValueError) as exc:
-            await self.update_scan(
-                scan_id, status="failed", error=str(exc), finished_at=now_iso()
-            )
+            await finish("failed", error=str(exc))
         except asyncio.CancelledError:
-            await self.update_scan(
-                scan_id,
-                status="failed",
-                error="Scan interrupted by API shutdown.",
-                finished_at=now_iso(),
-            )
+            if self.stop_requested:
+                await finish("stopped")
+            else:
+                await finish("failed", error="Scan interrupted by API shutdown.")
             raise
         except Exception:
             log.exception("Scan %s failed", scan_id)
-            await self.update_scan(
-                scan_id,
-                status="failed",
-                error="Scan failed. Check the API logs.",
-                finished_at=now_iso(),
-            )
+            await finish("failed", error="Scan failed. Check the API logs.")
 
-    async def extract(self, pages, start, end, *, code=None):
+    async def extract(self, pages, start, end, *, code=None, model=MODEL):
         excerpt = collapse_ws(
             "\n".join(
                 f"--- PAGE {i + 1} ---\n{pages[i]}" for i in range(start, end + 1)
@@ -290,7 +315,7 @@ class Workbench:
         response = await self.ollama.post(
             "/api/generate",
             json={
-                "model": MODEL,
+                "model": model,
                 "prompt": prompt,
                 "format": ExtractionPayload.model_json_schema(),
                 "stream": False,
@@ -330,31 +355,45 @@ async def scan_record(db, scan_id):
     return record
 
 
-def launch_scan(workbench, scan_id, pdf, validate, target=None):
-    workbench.scan_id = scan_id
-    workbench.scan_task = asyncio.create_task(
-        workbench.scan(scan_id, pdf, validate, target)
-    )
+async def read_upload(request):
+    if request.headers.get("content-type", "").split(";")[0] != "application/pdf":
+        raise HTTPException(415, "Upload a PDF file.")
+    pdf = bytearray()
+    async for chunk in request.stream():
+        if len(pdf) + len(chunk) > MAX_UPLOAD:
+            raise HTTPException(413, "PDFs must be 30 MB or smaller.")
+        pdf.extend(chunk)
+    if b"%PDF-" not in pdf[:1024]:
+        raise HTTPException(422, "The uploaded file is not a PDF.")
+    return bytes(pdf)
+
+
+def upload_filename(request):
+    return PurePath(request.query_params.get("filename", "Tariff.pdf")).name[:255]
 
 
 @router.get("/model")
 async def get_model(request: Request):
     workbench = request.app.state.workbench
-    if workbench.pull_task and not workbench.pull_task.done():
-        return {"model": MODEL, **workbench.pull_state}
+    activity = {
+        "comparing": bool(workbench.running_scan and workbench.job_kind == "benchmark")
+    }
+    if workbench.pulling and workbench.pull_name == MODEL:
+        return {"model": MODEL, **activity, **workbench.pull_state}
     try:
         if await workbench.model_ready():
-            return {"model": MODEL, "status": "ready"}
+            return {"model": MODEL, **activity, "status": "ready"}
     except (httpx.HTTPError, ValueError, KeyError):
         return {
             "model": MODEL,
+            **activity,
             "status": "unavailable",
             "message": "Could not connect to Ollama.",
         }
     state = workbench.pull_state
-    if state["status"] != "failed":
+    if state["status"] != "failed" or workbench.pull_name != MODEL:
         state = {"status": "missing"}
-    return {"model": MODEL, **state}
+    return {"model": MODEL, **activity, **state}
 
 
 @router.post("/model/pull", status_code=202)
@@ -362,10 +401,16 @@ async def start_pull(request: Request):
     if request.headers.get("content-type", "").split(";")[0] != "application/json":
         raise HTTPException(415, "Expected a JSON request.")
     workbench = request.app.state.workbench
-    if not workbench.pull_task or workbench.pull_task.done():
-        workbench.pull_state = {"status": "pulling", "message": "Starting download"}
-        workbench.pull_task = asyncio.create_task(workbench.pull_model())
-    return {"model": MODEL, **workbench.pull_state}
+    async with workbench.start_lock:
+        if workbench.running_scan:
+            raise HTTPException(
+                409, "Wait for the current scan or comparison to finish."
+            )
+        if workbench.pulling and workbench.pull_name != MODEL:
+            raise HTTPException(409, "Another model download is already running.")
+        if not workbench.pulling:
+            workbench.launch_pull(MODEL)
+        return {"model": MODEL, **workbench.pull_state}
 
 
 @router.post("/scans", status_code=202)
@@ -374,9 +419,9 @@ async def start_scan(request: Request, validate: bool = True):
         raise HTTPException(415, "Upload a PDF file.")
     workbench = request.app.state.workbench
     async with workbench.start_lock:
-        if workbench.running_scan:
+        if workbench.running_scan or workbench.pulling:
             raise HTTPException(
-                409, "A scan is already running. Wait for it to finish."
+                409, "Wait for the current scan, comparison, or download to finish."
             )
         try:
             ready = await workbench.model_ready()
@@ -385,13 +430,7 @@ async def start_scan(request: Request, validate: bool = True):
         if not ready:
             raise HTTPException(409, "Download the model before starting a scan.")
 
-        pdf = bytearray()
-        async for chunk in request.stream():
-            if len(pdf) + len(chunk) > MAX_UPLOAD:
-                raise HTTPException(413, "PDFs must be 30 MB or smaller.")
-            pdf.extend(chunk)
-        if b"%PDF-" not in pdf[:1024]:
-            raise HTTPException(422, "The uploaded file is not a PDF.")
+        pdf = await read_upload(request)
 
         doc_id = "sha256:" + hashlib.sha256(pdf).hexdigest()
         scan_id = uuid4().hex
@@ -400,14 +439,12 @@ async def start_scan(request: Request, validate: bool = True):
             {"$setOnInsert": {"doc_id": doc_id, "ingested_at": now_iso()}},
             upsert=True,
         )
-        await save_pdf(workbench.db, scan_id, bytes(pdf))
+        await save_pdf(workbench.db, scan_id, pdf)
         await workbench.db.scans.insert_one(
             {
                 "_id": scan_id,
                 "doc_id": doc_id,
-                "filename": PurePath(
-                    request.query_params.get("filename", "Tariff.pdf")
-                ).name[:255],
+                "filename": upload_filename(request),
                 "model": MODEL,
                 "prompt_version": f"{PROMPT_VERSION}+workbench_v3",
                 "source_id": scan_id,
@@ -419,7 +456,7 @@ async def start_scan(request: Request, validate: bool = True):
                 "results": [],
             }
         )
-        launch_scan(workbench, scan_id, pdf, validate)
+        workbench.launch(scan_id, workbench.scan(scan_id, pdf, validate))
         return {"scan_id": scan_id}
 
 
@@ -438,6 +475,22 @@ async def get_scan(scan_id: str, request: Request):
     for path, schedule in scan_schedules(scan):
         schedule.setdefault("revision_id", revision_key(scan_id, path, schedule))
     return present_scan(scan, running_scan)
+
+
+@router.post("/scans/{scan_id}/stop")
+async def stop_scan(scan_id: str, request: Request):
+    workbench = request.app.state.workbench
+    async with workbench.start_lock:
+        record = await scan_record(workbench.db, scan_id)
+        if workbench.running_scan == scan_id:
+            await workbench.stop()
+            # A queued task can be cancelled before it reaches the scan handler.
+            await workbench.db.scans.update_one(
+                {"_id": scan_id, "status": {"$in": sorted(ACTIVE)}},
+                {"$set": {"status": "stopped", "finished_at": now_iso()}},
+            )
+            record = await scan_record(workbench.db, scan_id)
+    return present_scan(record, None)
 
 
 @router.delete("/scans/{scan_id}", status_code=204)
@@ -464,7 +517,7 @@ async def delete_scan(scan_id: str, request: Request):
 async def list_scans(request: Request):
     running_scan = request.app.state.workbench.running_scan
     cursor = request.app.state.db.scans.find(
-        {},
+        {"benchmark_id": {"$exists": False}},
         {"results": 0, "document_map": 0, "revision_history": 0, "review_history": 0},
     ).sort("created_at", -1)
     scans = await cursor.to_list(30)
@@ -538,8 +591,10 @@ async def retry_schedule(
         raise HTTPException(415, "Expected a JSON request.")
     workbench = request.app.state.workbench
     async with workbench.start_lock:
-        if workbench.running_scan:
-            raise HTTPException(409, "A scan is already running.")
+        if workbench.running_scan or workbench.pulling:
+            raise HTTPException(
+                409, "Wait for the current scan, comparison, or download to finish."
+            )
         original = await scan_record(workbench.db, scan_id)
         target = next(
             (
@@ -577,7 +632,7 @@ async def retry_schedule(
                 "results": [],
             }
         )
-        launch_scan(workbench, retry_id, pdf, validate, target)
+        workbench.launch(retry_id, workbench.scan(retry_id, pdf, validate, target))
         return {"scan_id": retry_id}
 
 

@@ -2,10 +2,12 @@ from copy import deepcopy
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 from gridfs import NoFile
 from httpx import ASGITransport, AsyncClient
 from pymongo.errors import ServerSelectionTimeoutError
 
+from api.benchmarks import run_benchmark
 from api.main import app
 
 
@@ -251,3 +253,209 @@ class ApiTests(IsolatedAsyncioTestCase):
             ).status_code,
             409,
         )
+
+    async def test_stop_cancels_active_scan_and_preserves_results(self):
+        import asyncio
+
+        workbench = app.state.workbench
+        running = asyncio.Event()
+        record = {
+            "_id": "stop-me",
+            "status": "extracting",
+            "results": [{"schedules": []}],
+        }
+        self.db.scans.find_one = AsyncMock(side_effect=lambda *args: deepcopy(record))
+
+        async def update(_query, operation):
+            record.update(operation["$set"])
+
+        self.db.scans.update_one = AsyncMock(side_effect=update)
+
+        async def extraction(*_args, **_kwargs):
+            running.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch("api.workbench.read_pdf_pages", return_value=["Standard Rate   RS"]),
+            patch.object(workbench, "extract", side_effect=extraction),
+        ):
+            workbench.launch("stop-me", workbench.scan("stop-me", b"%PDF-"))
+            await asyncio.wait_for(running.wait(), timeout=2)
+            response = await self.client.post("/v1/scans/stop-me/stop")
+        self.assertEqual(response.status_code, 200)
+        stopped = response.json()
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertEqual(stopped["results"], [{"schedules": []}])
+        self.assertGreaterEqual(stopped["elapsed_seconds"], 0)
+        self.assertIsNone(workbench.running_scan)
+
+    async def test_stopping_queued_scan_before_handler_still_records_stop(self):
+        workbench = app.state.workbench
+        self.db.scans.find_one = AsyncMock(
+            side_effect=[
+                {"_id": "queued", "status": "queued"},
+                {"_id": "queued", "status": "stopped"},
+            ]
+        )
+        self.db.scans.update_one = AsyncMock()
+        workbench.scan_id = "queued"
+        workbench.scan_task = Mock()
+        workbench.scan_task.done.return_value = False
+
+        async def finish_stop():
+            workbench.scan_task = None
+
+        with patch.object(workbench, "stop", side_effect=finish_stop):
+            response = await self.client.post("/v1/scans/queued/stop")
+        self.assertEqual(response.json()["status"], "stopped")
+        self.assertEqual(
+            self.db.scans.update_one.await_args.args[1]["$set"]["status"], "stopped"
+        )
+
+    async def test_comparison_rejects_duplicate_unknown_and_too_many_models(self):
+        workbench = app.state.workbench
+        self.db.benchmarks.insert_one = AsyncMock()
+        with patch.object(workbench, "installed_models", return_value=["a", "b"]):
+            for models in (
+                "model=a&model=a",
+                "model=a&model=c",
+                "model=a",
+                "model=a&model=b&model=c&model=d&model=e",
+            ):
+                response = await self.client.post(
+                    "/v1/benchmarks?" + models,
+                    headers={"Content-Type": "application/pdf"},
+                    content=b"%PDF-same",
+                )
+                self.assertEqual(response.status_code, 422, models)
+        self.db.benchmarks.insert_one.assert_not_awaited()
+
+    async def test_comparison_runs_two_models_sequentially_with_identical_bytes(self):
+        workbench = app.state.workbench
+        self.db.benchmarks.insert_one = AsyncMock()
+        self.db.benchmarks.update_one = AsyncMock()
+        self.db.scans.insert_one = AsyncMock()
+        completed = []
+
+        async def scan(_, pdf, *, model):
+            self.assertEqual(pdf, b"%PDF-same")
+            self.assertEqual(workbench.job_kind, "benchmark")
+            completed.append(model)
+
+        with (
+            patch.object(workbench, "installed_models", return_value=["a", "b"]),
+            patch.object(workbench, "scan", side_effect=scan),
+        ):
+            response = await self.client.post(
+                "/v1/benchmarks?model=b&model=a&filename=fixture.pdf",
+                headers={"Content-Type": "application/pdf"},
+                content=b"%PDF-same",
+            )
+            self.assertEqual(response.status_code, 202)
+            await workbench.scan_task
+        self.assertEqual(completed, ["b", "a"])
+        record = self.db.benchmarks.insert_one.await_args.args[0]
+        self.assertEqual(record["filename"], "fixture.pdf")
+        self.assertEqual(len(record["document_sha256"]), 64)
+        self.assertEqual(
+            self.db.benchmarks.update_one.await_args.args[1]["$set"]["status"],
+            "completed",
+        )
+        self.assertIsNone(workbench.running_scan)
+
+    async def test_model_download_validates_tag_and_reports_progress(self):
+        workbench = app.state.workbench
+        with (
+            patch.object(workbench, "installed_models", return_value=["z", "a"]),
+            patch.object(workbench, "pull_model", new_callable=AsyncMock) as pull,
+        ):
+            invalid = await self.client.post(
+                "/v1/models/pull", json={"model": "http://localhost:80"}
+            )
+            self.assertEqual(invalid.status_code, 422)
+            response = await self.client.post(
+                "/v1/models/pull", json={"model": "example:7b"}
+            )
+            self.assertEqual(response.status_code, 202)
+            await workbench.pull_task
+            pull.assert_awaited_once_with("example:7b")
+            catalog = (await self.client.get("/v1/models")).json()
+            self.assertEqual(catalog["models"], ["a", "z"])
+            self.assertEqual(catalog["download"]["model"], "example:7b")
+
+    async def test_benchmark_history_and_metrics_after_stop(self):
+        import asyncio
+
+        workbench = app.state.workbench
+        records = [{"_id": "comparison", "status": "running", "models": ["a", "b"]}]
+        entered = asyncio.Event()
+        scan_record = {
+            "model": "a",
+            "status": "extracting",
+            "completed": 1,
+            "total": 2,
+            "results": [],
+        }
+        self.db.benchmarks.find_one = AsyncMock(
+            side_effect=lambda *args: deepcopy(records[0])
+        )
+        self.db.benchmarks.find.return_value.sort.return_value.to_list = AsyncMock(
+            side_effect=lambda *args: deepcopy(records)
+        )
+        self.db.scans.find.return_value.to_list = AsyncMock(return_value=[scan_record])
+
+        async def update(_query, operation):
+            records[0].update(operation["$set"])
+
+        self.db.benchmarks.update_one = AsyncMock(side_effect=update)
+        self.db.scans.insert_one = AsyncMock()
+
+        async def scan(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(workbench, "scan", side_effect=scan):
+            workbench.launch(
+                "comparison",
+                run_benchmark(workbench, "comparison", ["a", "b"], b"%PDF-"),
+                kind="benchmark",
+            )
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            ongoing = (await self.client.get("/v1/benchmarks")).json()[0]
+            self.assertEqual(ongoing["status"], "running")
+            response = await self.client.post("/v1/benchmarks/comparison/stop")
+            self.assertEqual(response.status_code, 204)
+        result = (await self.client.get("/v1/benchmarks/comparison")).json()
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["runs"][0]["status"], "stopped")
+        self.assertEqual(result["runs"][0]["processed"], 1)
+        self.db.scans.insert_one.assert_awaited_once()
+        self.assertIsNone(workbench.running_scan)
+
+    async def test_benchmark_details_and_stop_return_not_found(self):
+        self.db.benchmarks.find_one = AsyncMock(return_value=None)
+        self.assertEqual(
+            (await self.client.get("/v1/benchmarks/missing")).status_code, 404
+        )
+        self.assertEqual(
+            (await self.client.post("/v1/benchmarks/missing/stop")).status_code, 404
+        )
+
+    async def test_model_selection_rejects_unavailable_ollama_and_active_worker(self):
+        workbench = app.state.workbench
+        with patch.object(
+            workbench, "installed_models", side_effect=httpx.ConnectError("offline")
+        ):
+            self.assertEqual((await self.client.get("/v1/models")).status_code, 503)
+        workbench.scan_id = "occupied"
+        workbench.scan_task = Mock()
+        workbench.scan_task.done.return_value = False
+        try:
+            response = await self.client.post("/v1/benchmarks?model=a&model=b")
+            self.assertEqual(response.status_code, 409)
+            response = await self.client.post(
+                "/v1/models/pull", json={"model": "qwen2.5:3b"}
+            )
+            self.assertEqual(response.status_code, 409)
+        finally:
+            workbench.scan_task = None

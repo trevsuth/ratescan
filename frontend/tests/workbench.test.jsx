@@ -143,3 +143,103 @@ describe('scan deletion', () => {
     expect(screen.getByRole('button', { name: /Example tariff/ })).toBeTruthy();
   });
 });
+
+it('stops the active scan and keeps its saved schedule visible', async () => {
+  const scan = makeScan();
+  scan.status = 'extracting';
+  scan.total = 3;
+  scan.completed = 1;
+  const fetch = vi.fn(async (url, options) => {
+    if (url === '/api/v1/model') return Response.json({ model: 'test-model', status: 'ready' });
+    if (url === '/api/v1/scans') return Response.json([scan]);
+    if (url === '/api/v1/scans/sample/stop' && options.method === 'POST') scan.status = 'stopped';
+    return Response.json(scan);
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Stop scan' }));
+  await screen.findByText(/Scan stopped. Completed schedule results/);
+  expect(screen.getByRole('heading', { name: 'General Service' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Stop scan' })).toBeNull();
+});
+
+it('downloads a model, limits a comparison to four, and shows results and findings', async () => {
+  const models = ['a:latest', 'b:latest', 'c:latest', 'd:latest', 'e:latest'];
+  const comparison = {
+    benchmark_id: 'test', filename: 'tariff.pdf', status: 'running',
+    models: models.slice(0, 4), created_at: '2026-11-28T12:00:00Z',
+    runs: [{
+      model: models[0], status: 'partial', elapsed_seconds: 2.5, processed: 2, planned: 2,
+      extraction_issues: 1, validation_issues: 2, unresolved_ranges: 1,
+      schedules: 2, charges: 4, findings: [{ pages: '1–2', message: 'Missing charge citation' }],
+    }],
+  };
+  let started = false;
+  const fetch = vi.fn(async (url, options) => {
+    if (url === '/api/v1/model') return Response.json({ model: 'test-model', status: 'ready' });
+    if (url === '/api/v1/scans') return Response.json([]);
+    if (url === '/api/v1/models') return Response.json({ models, download: { status: 'idle' } });
+    if (url === '/api/v1/models/pull') {
+      expect(JSON.parse(options.body)).toEqual({ model: 'new:3b' });
+      return Response.json({ model: 'new:3b', status: 'pulling', message: 'Downloading' });
+    }
+    if (url === '/api/v1/benchmarks') return Response.json(started ? [comparison] : []);
+    if (url.startsWith('/api/v1/benchmarks?')) {
+      expect(options.body.name).toBe('tariff.pdf');
+      const query = new URLSearchParams(url.split('?')[1]);
+      expect(query.getAll('model')).toEqual(models.slice(0, 4));
+      started = true;
+      return Response.json({ benchmark_id: 'test' });
+    }
+    if (url.endsWith('/stop')) {
+      comparison.status = 'stopped';
+      return new Response(null, { status: 204 });
+    }
+    return Response.json(comparison);
+  });
+
+  vi.stubGlobal('fetch', fetch);
+  render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Model comparison' }));
+  await screen.findByRole('checkbox', { name: models[0] });
+  for (const model of models.slice(0, 4)) {
+    fireEvent.click(screen.getByRole('checkbox', { name: model }));
+  }
+  expect(screen.getByRole('checkbox', { name: models[4] }).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText('Model name or tag'), { target: { value: 'new:3b' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Download model' }));
+  await screen.findByText('new:3b · Downloading');
+  fireEvent.change(screen.getByLabelText('Comparison PDF'), {
+    target: { files: [new File(['%PDF-'], 'tariff.pdf', { type: 'application/pdf' })] },
+  });
+  const start = screen.getByRole('button', { name: 'Run comparison' });
+  await waitFor(() => expect(start.disabled).toBe(false), { timeout: 3000 });
+  fireEvent.click(start);
+  await screen.findByText('2.50 s');
+  expect(screen.getByText(/Missing charge citation/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Stop comparison' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop comparison' })).toBeNull());
+});
+
+it('jumps to a numbered PDF page and rejects out-of-range pages', async () => {
+  const scan = makeScan();
+  scan.source_id = 'sample';
+  scan.page_count = 6;
+  vi.stubGlobal('fetch', vi.fn(async url => {
+    if (url === '/api/v1/model') return Response.json({ model: 'test-model', status: 'ready' });
+    if (url === '/api/v1/scans') return Response.json([scan]);
+    return Response.json(scan);
+  }));
+
+  render(<App />);
+  const page = await screen.findByRole('spinbutton', { name: 'PDF page' });
+  const jump = screen.getByRole('button', { name: 'Go to page' });
+  fireEvent.change(page, { target: { value: '7' } });
+  expect(page.checkValidity()).toBe(false);
+  fireEvent.click(jump);
+  expect(screen.getByTitle('Source PDF at page 1')).toBeTruthy();
+
+  fireEvent.change(page, { target: { value: '4' } });
+  fireEvent.click(jump);
+  expect(screen.getByTitle('Source PDF at page 4').getAttribute('src')).toBe('/api/v1/scans/sample/pdf#page=4');
+});
