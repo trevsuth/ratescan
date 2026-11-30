@@ -358,6 +358,9 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
 
 export function App() {
   const [model, setModel] = useState(null);
+  const [catalog, setCatalog] = useState(null);
+  const [catalogError, setCatalogError] = useState('');
+  const [modelChoice, setModelChoice] = useState('');
   const [tab, setTab] = useState('scan');
   const [history, setHistory] = useState([]);
   const [historyVersion, refreshHistory] = useState(0);
@@ -373,6 +376,12 @@ export function App() {
   const [pulling, setPulling] = useState(false);
 
   usePoll(() => api('/model'), 'model', 2000, value => { setModel(value); setModelError(''); }, setModelError);
+  usePoll(() => api('/models'), tab === 'scan' ? 'scan-models' : null, 2000,
+    value => { setCatalog(value); setCatalogError(''); }, setCatalogError);
+  const installed = catalog?.models ?? [];
+  const selectedModel = installed.includes(modelChoice) ? modelChoice
+    : installed.includes(model?.model) ? model.model : installed[0] || '';
+  const downloading = model?.status === 'pulling' || catalog?.download?.status === 'pulling';
   usePoll(() => api('/scans'), historyVersion, 3000, rows => {
     setHistory(rows);
     setHistoryError('');
@@ -395,11 +404,11 @@ export function App() {
 
   async function submit(event) {
     event.preventDefault();
-    if (!file || starting) return;
+    if (!file || !selectedModel || starting) return;
     setStarting(true);
     setScanError('');
     try {
-      const { scan_id } = await api(`/scans?filename=${encodeURIComponent(file.name)}&validate=${validate}`, {
+      const { scan_id } = await api(`/scans?filename=${encodeURIComponent(file.name)}&validate=${validate}&model=${encodeURIComponent(selectedModel)}`, {
         method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: file,
       });
       setResultError('');
@@ -430,25 +439,33 @@ export function App() {
       <main className="shell">
         <nav className="workbench-tabs" aria-label="Workbench">
           <button type="button" aria-current={tab === 'scan' ? 'page' : undefined} onClick={() => setTab('scan')}>Scans</button>
-          <button type="button" aria-current={tab === 'models' ? 'page' : undefined} onClick={() => setTab('models')}>Model comparison</button>
+          <button type="button" aria-current={tab === 'models' ? 'page' : undefined} onClick={() => setTab('models')}>Model Administration</button>
         </nav>
         {tab === 'models' ? <Benchmark scanRunning={scanRunning} /> : <>
         <div className="intro"><h1>Rate book scanner</h1><p>Extract utility rates from a tariff PDF and review the charges and source citations.</p></div>
         <div className="setup-grid">
           <section className="panel setup">
-            <div className="section-title"><span className="section-icon"><Icon name="model" /></span><h2>Extraction model</h2>{model && <Status value={model.status}>{modelLabels[model.status]}</Status>}</div>
-            <p className="model-name">{model?.model || 'Checking Ollama…'}</p>
+            <div className="section-title"><span className="section-icon"><Icon name="model" /></span><h2>Extraction model</h2>{selectedModel ? <Status value="ready">Ready</Status> : model && <Status value={model.status}>{modelLabels[model.status]}</Status>}</div>
+            <label className="model-select">Installed model
+              <select value={selectedModel} onChange={event => setModelChoice(event.target.value)}>
+                {!selectedModel && <option value="">{catalog ? 'No models installed' : 'Checking Ollama…'}</option>}
+                {installed.map(name => <option key={name}>{name}</option>)}
+              </select>
+            </label>
+            {!installed.length && <p className="meta">Manage downloads in Model Administration.</p>}
+            {catalogError && !modelError && <p className="error" role="alert">{catalogError}</p>}
+            {!installed.length && model?.model && <p className="meta">Default model · {model.model}</p>}
             {model?.status === 'pulling' && <div role="status"><progress aria-label="Model layer download progress" max={model.total || 1} value={model.total ? model.completed : undefined} /><p className="meta download-message">{model.total ? `Downloading model layer · ${Math.floor((model.completed || 0) / model.total * 100)}%` : model.message}</p></div>}
             {model?.status !== 'pulling' && model?.message && <p className="meta">{model.message}</p>}
             {modelError && <p className="error" role="alert">{modelError}</p>}
-            {['missing', 'failed'].includes(model?.status) && <button type="button" className="secondary" onClick={pull} disabled={pulling}><Icon name="model" size={18} />{pulling ? 'Starting download…' : 'Download model'}</button>}
+            {!installed.length && ['missing', 'failed'].includes(model?.status) && <button type="button" className="secondary" onClick={pull} disabled={pulling || downloading || scanRunning || model?.comparing}><Icon name="model" size={18} />{pulling ? 'Starting download…' : 'Download model'}</button>}
           </section>
           <section className="panel setup">
             <div className="section-title"><span className="section-icon"><Icon name="upload" /></span><h2>Upload rate book</h2></div>
             <form onSubmit={submit}>
               <label className="file-picker"><Icon name="file" size={18} /><span>{file?.name || 'Choose a PDF'}</span><input aria-label="Choose a rate book PDF" type="file" accept=".pdf,application/pdf" onChange={chooseFile} /></label>
               <label className="validation-option"><input type="checkbox" checked={validate} onChange={event => setValidate(event.target.checked)} /> Validate extraction</label>
-              <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || model?.status !== 'ready' || scanRunning || model?.comparing || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : model?.comparing ? 'Comparison running' : 'Run scan'}</button></div>
+              <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || !selectedModel || downloading || scanRunning || model?.comparing || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : model?.comparing ? 'Comparison running' : 'Run scan'}</button></div>
             </form>
             {scanError && <p className="error" role="alert">{scanError}</p>}
           </section>
@@ -474,7 +491,7 @@ export function App() {
                 setSelected(current => current === id ? null : current);
                 refreshHistory(version => version + 1);
               }}
-              canRetry={!scanRunning && !model?.comparing && model?.status === 'ready'} onRetry={setSelected}
+              canRetry={!scanRunning && !model?.comparing && !downloading && installed.includes(selectedScan?.model || model?.model)} onRetry={setSelected}
               reload={async () => { setScan(await api(`/scans/${selected}`)); }} />}
           </section>
         </div>

@@ -41,6 +41,7 @@ function mockServer({ editFailure = null, deleteFailure = null } = {}) {
     if (url === '/api/v1/model') {
       return Response.json({ model: 'test-model', status: 'ready' });
     }
+    if (url === '/api/v1/models') return Response.json({ models: ['test-model'] });
     if (url === '/api/v1/scans') {
       return Response.json(scan ? [scan] : []);
     }
@@ -200,7 +201,7 @@ it('downloads a model, limits a comparison to four, and shows results and findin
 
   vi.stubGlobal('fetch', fetch);
   render(<App />);
-  fireEvent.click(screen.getByRole('button', { name: 'Model comparison' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Model Administration' }));
   await screen.findByRole('checkbox', { name: models[0] });
   for (const model of models.slice(0, 4)) {
     fireEvent.click(screen.getByRole('checkbox', { name: model }));
@@ -247,10 +248,12 @@ it('jumps to a numbered PDF page and rejects out-of-range pages', async () => {
 it('uploads a PDF after selecting the validation option and blocks oversized input', async () => {
   const scan = makeScan();
   const fetch = vi.fn(async (url, options) => {
-    if (url === '/api/v1/model') return Response.json({ model: 'fixture', status: 'ready' });
+    if (url === '/api/v1/model') return Response.json({ model: 'default:7b', status: 'missing' });
+    if (url === '/api/v1/models') return Response.json({ models: ['fixture', 'other:3b'] });
     if (url === '/api/v1/scans') return Response.json([]);
     if (url.startsWith('/api/v1/scans?')) {
       expect(url).toContain('validate=false');
+      expect(new URL(url, 'http://localhost').searchParams.get('model')).toBe('other:3b');
       expect(options.body.name).toBe('rates.pdf');
       return Response.json({ scan_id: 'sample' });
     }
@@ -258,7 +261,8 @@ it('uploads a PDF after selecting the validation option and blocks oversized inp
   });
   vi.stubGlobal('fetch', fetch);
   render(<App />);
-  await screen.findByText('Ready');
+  await screen.findByRole('option', { name: 'other:3b' });
+  fireEvent.change(screen.getByLabelText('Installed model'), { target: { value: 'other:3b' } });
   const input = screen.getByLabelText('Choose a rate book PDF');
   const oversized = new File(['large'], 'large.pdf');
   Object.defineProperty(oversized, 'size', { value: 31 * 1024 * 1024 });
@@ -322,6 +326,7 @@ it('navigates source evidence, reviews a TOU schedule, and retries a range', asy
   });
   const fetch = vi.fn(async (url, options) => {
     if (url === '/api/v1/model') return Response.json({ model: 'fixture', status: 'ready' });
+    if (url === '/api/v1/models') return Response.json({ models: [scan.model] });
     if (url === '/api/v1/scans') return Response.json([scan]);
     if (url.endsWith('/review')) {
       schedule.review = { approved: JSON.parse(options.body).approved };
@@ -360,4 +365,113 @@ it('navigates source evidence, reviews a TOU schedule, and retries a range', asy
   expect(screen.getByTitle('Source PDF at page 2')).toBeTruthy();
   fireEvent.click(screen.getAllByRole('button', { name: 'Retry range' })[0]);
   expect(await screen.findByRole('heading', { name: 'Retried tariff.pdf' })).toBeTruthy();
+});
+
+it('uploads an optional golden record with the PDF and displays exact matches', async () => {
+  const report = {
+    benchmark_id: 'golden-run', filename: 'rates.pdf', status: 'completed',
+    models: ['one', 'two'], golden_filename: 'verified.json', golden_complete_document: true,
+    created_at: '2026-11-28T12:00:00Z',
+    runs: [{
+      model: 'one', status: 'completed', elapsed_seconds: 10, seconds_per_excerpt: 2.5,
+      planned: 4, processed: 4, schedules: 3, schedules_with_findings: 1,
+      charge_amounts: 9, cited_charge_amounts: 8,
+      reference: {
+        schedules_matched: 2, schedules_expected: 4, schedules_reported: 3,
+        charges_matched: 7, charges_expected: 11, charges_reported: 9,
+      },
+    }],
+  };
+  const fetch = vi.fn(async (url, options) => {
+    if (url === '/api/v1/models') return Response.json({ models: ['one', 'two'] });
+    if (url === '/api/v1/model') return Response.json({ status: 'ready' });
+    if (url === '/api/v1/scans' || url === '/api/v1/benchmarks') return Response.json([]);
+    if (url.startsWith('/api/v1/benchmarks?')) {
+      expect(options.headers).toBeUndefined();
+      expect(options.body.get('pdf').name).toBe('rates.pdf');
+      expect(options.body.get('golden').name).toBe('verified.json');
+      return Response.json({ benchmark_id: 'golden-run' });
+    }
+    return Response.json(report);
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Model Administration' }));
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'one' }));
+  fireEvent.click(screen.getByRole('checkbox', { name: 'two' }));
+  fireEvent.change(screen.getByLabelText('Comparison PDF'), {
+    target: { files: [new File(['%PDF-'], 'rates.pdf', { type: 'application/pdf' })] },
+  });
+  const picker = screen.getByLabelText('Golden record (optional)');
+  const oversized = new File(['large'], 'large.json');
+  Object.defineProperty(oversized, 'size', { value: 1024 * 1024 + 1 });
+  const start = screen.getByRole('button', { name: 'Run comparison' });
+  fireEvent.change(picker, { target: { files: [oversized] } });
+  expect(start.disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Remove golden record' }));
+  expect(start.disabled).toBe(false);
+
+  fireEvent.change(picker, {
+    target: { files: [new File(['{}'], 'verified.json', { type: 'application/json' })] },
+  });
+  fireEvent.click(start);
+  const table = await screen.findByRole('table', { name: /Golden record matches/ });
+  expect(table.textContent).toContain('7 / 11');
+  expect(table.textContent).toContain('7 / 9');
+  expect(screen.getByText('8 / 9')).toBeTruthy();
+  expect(screen.getByText('2.50')).toBeTruthy();
+});
+
+it('confirms model removal and removes it from the comparison choices', async () => {
+  let models = ['fixture', 'other:3b'];
+  const fetch = vi.fn(async (url, options) => {
+    if (url === '/api/v1/model') return Response.json({ model: 'fixture', status: 'ready' });
+    if (url === '/api/v1/models' && options?.method === 'DELETE') {
+      const { model } = JSON.parse(options.body);
+      models = models.filter(name => name !== model);
+      return new Response(null, { status: 204 });
+    }
+    if (url === '/api/v1/models') return Response.json({ models });
+    return Response.json([]);
+  });
+  vi.stubGlobal('fetch', fetch);
+  vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+  render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Model Administration' }));
+  const remove = await screen.findByRole('button', { name: 'Remove other:3b' });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'other:3b' }));
+  fireEvent.click(remove);
+  expect(fetch.mock.calls.some(([, options]) => options?.method === 'DELETE')).toBe(false);
+  fireEvent.click(remove);
+  await waitFor(() => expect(screen.queryByRole('checkbox', { name: 'other:3b' })).toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: 'Scans' }));
+  await screen.findByRole('option', { name: 'fixture' });
+  expect(screen.queryByRole('option', { name: 'other:3b' })).toBeNull();
+});
+
+it('fills the download form from suggested models without starting a pull', async () => {
+  const fetch = vi.fn(async (url, options) => {
+    if (url === '/api/v1/models') return Response.json({ models: ['qwen2.5:7b-instruct'] });
+    if (url === '/api/v1/models/pull') {
+      expect(JSON.parse(options.body)).toEqual({ model: 'llama3.2:3b' });
+      return Response.json({ model: 'llama3.2:3b', status: 'pulling', message: 'Downloading' });
+    }
+    return Response.json([]);
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Model Administration' }));
+  const summary = screen.getByText('Suggested models');
+  const suggestions = summary.closest('details');
+  expect(suggestions.open).toBe(false);
+  fireEvent.click(summary);
+  expect(suggestions.open).toBe(true);
+  await screen.findByText('Installed');
+  fireEvent.click(screen.getByRole('button', { name: 'Use tag llama3.2:3b' }));
+  expect(screen.getByLabelText('Model name or tag').value).toBe('llama3.2:3b');
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/models/pull'))).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Download model' }));
+  await screen.findByText('llama3.2:3b · Downloading');
+  fireEvent.click(summary);
+  expect(suggestions.open).toBe(false);
 });

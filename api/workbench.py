@@ -413,8 +413,21 @@ async def start_pull(request: Request):
         return {"model": MODEL, **workbench.pull_state}
 
 
+async def require_scan_model(workbench, model):
+    try:
+        ready = (
+            await workbench.model_ready()
+            if model == MODEL
+            else model in await workbench.installed_models()
+        )
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        raise HTTPException(503, "Could not connect to Ollama.") from exc
+    if not ready:
+        raise HTTPException(409, f"Download {model} before starting a scan.")
+
+
 @router.post("/scans", status_code=202)
-async def start_scan(request: Request, validate: bool = True):
+async def start_scan(request: Request, validate: bool = True, model: str = MODEL):
     if request.headers.get("content-type", "").split(";")[0] != "application/pdf":
         raise HTTPException(415, "Upload a PDF file.")
     workbench = request.app.state.workbench
@@ -423,12 +436,7 @@ async def start_scan(request: Request, validate: bool = True):
             raise HTTPException(
                 409, "Wait for the current scan, comparison, or download to finish."
             )
-        try:
-            ready = await workbench.model_ready()
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            raise HTTPException(503, "Could not connect to Ollama.") from exc
-        if not ready:
-            raise HTTPException(409, "Download the model before starting a scan.")
+        await require_scan_model(workbench, model)
 
         pdf = await read_upload(request)
 
@@ -445,7 +453,7 @@ async def start_scan(request: Request, validate: bool = True):
                 "_id": scan_id,
                 "doc_id": doc_id,
                 "filename": upload_filename(request),
-                "model": MODEL,
+                "model": model,
                 "prompt_version": PROMPT_VERSION,
                 "source_id": scan_id,
                 "validation_enabled": validate,
@@ -456,7 +464,7 @@ async def start_scan(request: Request, validate: bool = True):
                 "results": [],
             }
         )
-        workbench.launch(scan_id, workbench.scan(scan_id, pdf, validate))
+        workbench.launch(scan_id, workbench.scan(scan_id, pdf, validate, model=model))
         return {"scan_id": scan_id}
 
 
@@ -555,12 +563,8 @@ async def pdf_chunks(stream, start, end):
             yield chunk
 
 
-@router.get("/scans/{scan_id}/pdf")
-async def get_pdf(scan_id: str, request: Request):
-    db = request.app.state.db
-    record = await scan_record(db, scan_id)
-    stream = await open_pdf(db, record.get("source_id", scan_id))
-    byte_range = request.headers.get("range")
+async def pdf_response(db, source_id, byte_range):
+    stream = await open_pdf(db, source_id)
     size = stream.length
     try:
         start, end = pdf_range(byte_range, size)
@@ -580,6 +584,15 @@ async def get_pdf(scan_id: str, request: Request):
         media_type="application/pdf",
         status_code=206 if byte_range else 200,
         headers=headers,
+    )
+
+
+@router.get("/scans/{scan_id}/pdf")
+async def get_pdf(scan_id: str, request: Request):
+    db = request.app.state.db
+    record = await scan_record(db, scan_id)
+    return await pdf_response(
+        db, record.get("source_id", scan_id), request.headers.get("range")
     )
 
 
@@ -606,12 +619,8 @@ async def retry_schedule(
         )
         if target is None:
             raise HTTPException(404, "Mapped range not found.")
-        try:
-            ready = await workbench.model_ready()
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            raise HTTPException(503, "Could not connect to Ollama.") from exc
-        if not ready:
-            raise HTTPException(409, "Download the model before starting a scan.")
+        model = original.get("model") or MODEL
+        await require_scan_model(workbench, model)
         source_id = original.get("source_id", scan_id)
         pdf = await load_pdf(workbench.db, source_id)
         retry_id = uuid4().hex
@@ -622,7 +631,7 @@ async def retry_schedule(
                 "source_id": source_id,
                 "doc_id": original["doc_id"],
                 "filename": original["filename"],
-                "model": MODEL,
+                "model": model,
                 "prompt_version": PROMPT_VERSION,
                 "validation_enabled": validate,
                 "created_at": now_iso(),
@@ -632,7 +641,9 @@ async def retry_schedule(
                 "results": [],
             }
         )
-        workbench.launch(retry_id, workbench.scan(retry_id, pdf, validate, target))
+        workbench.launch(
+            retry_id, workbench.scan(retry_id, pdf, validate, target, model=model)
+        )
         return {"scan_id": retry_id}
 
 

@@ -1,0 +1,37 @@
+{
+  "complete_document": false,
+  "schedules": [
+    {
+      "schedule_name": "Example Time-of-Use Rate",
+      "schedule_code": "TOU",
+      "periods": [
+        {
+          "name": "Peak",
+          "windows": [
+            {
+              "start": "13:00",
+              "end": "17:00",
+              "days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+              "months": [6, 7, 8, 9],
+              "season": "Summer"
+            }
+          ]
+        }
+      ],
+      "charges": [
+        {
+          "type": "customer",
+          "value": 0.45,
+          "unit": "$/day",
+          "applicability": { "phase": 1 }
+        },
+        {
+          "type": "energy",
+          "value": 0.21,
+          "unit": "$/kWh",
+          "applicability": { "periods": ["Peak"] }
+        }
+      ]
+    }
+  ]
+}
