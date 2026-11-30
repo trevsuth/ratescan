@@ -24,9 +24,12 @@ The FastAPI service exposes liveness, MongoDB readiness, and document metadata c
 
 ## Browser workbench
 
-Run `just up` and open [RateScan](http://localhost:3000). Download the default
-Ollama model from the workbench, choose a text-based tariff PDF, then select
-**Run scan**. RateScan first maps the PDF, then extracts rates from mapped
+Run `just up` and open [RateScan](http://localhost:3000). Download an Ollama model
+under **Model Administration**. On **Scans**, select an installed extraction
+model, choose a text-based tariff PDF, and select **Run scan**. Retrying a mapped
+range uses the original scan’s model.
+
+RateScan first maps the PDF, then extracts rates from mapped
 schedules and unresolved pages. The map matches index entries to printed sheet
 numbers when possible and records disagreements with page headings. It accounts
 for every page and highlights
@@ -61,16 +64,45 @@ the schedule results it has already saved. The scan remains in history as
 
 ### Compare models
 
-Open **Model comparison**, select two to four installed Ollama models, and
-upload one text-based tariff PDF. Download additional models by name or tag
-from the same tab. RateScan runs the models sequentially with the same PDF,
+Open **Model Administration** to download models by name or tag or remove
+installed models from Ollama. Under **Model comparison**, select two to four
+installed models and upload one text-based tariff PDF. RateScan runs the models sequentially with the same PDF,
 prompt settings, and automated validation.
 
 Comparison history shows each model's elapsed time, excerpts attempted and
 planned, extraction errors, validation findings, unresolved ranges, and schedule
 and charge counts. The elapsed time includes model loading when required.
-Cached models can affect timings. Counts and validation findings are useful
-for comparison, but accuracy still needs a review against the source tariff.
+Cached models can affect timings. Every comparison also shows seconds per
+attempted excerpt, schedules without validation findings, and the number of
+charge amounts with citations. These are diagnostic metrics.
+
+Optionally upload a golden-record JSON file up to 1 MB. Download the
+[example reference](frontend/public/golden-record.example.json) from the
+comparison tab. Include the PDF's verified schedule codes or names, charges,
+units, phase, and linked TOU periods and windows. The comparison reports
+how many expected schedules and charges each model found, and how many of
+its reported charges match. List all applicable charges for each included
+schedule. Set `complete_document` to `true` only if the reference covers the
+whole PDF, so extra schedules and charges can be counted. A subset reference
+only scores the schedules it describes.
+
+### Review model differences
+
+Open a finished comparison, select Model A and Model B, and choose **Show
+differences**. RateScan aligns schedules by code or an unambiguous name and
+compares charges by type, phase, and linked periods. Exact duplicate rows are
+matched first. Ambiguous remaining rows are shown separately. A golden record
+adds match, mismatch, and omission labels where it applies.
+
+New comparisons retain the source PDF so citations can open at the cited page.
+Older comparisons can still show differences from saved outputs. To judge a
+difference from an older comparison, rerun it to retain the PDF.
+
+Choose an installed **Judge model** and select **Judge difference** on a
+specific row. RateScan shows a confirmation if the judge participated in that
+comparison. The judge receives anonymized sides and selected PDF excerpts.
+Verdicts with unverified quotes are marked uncertain. Judge output is advisory
+and does not change reference scores or manual approvals.
 
 ## Useful recipes
 

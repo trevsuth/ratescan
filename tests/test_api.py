@@ -19,6 +19,7 @@ class ApiTests(IsolatedAsyncioTestCase):
         self.db = connected_client.get_default_database.return_value
         self.db.command = AsyncMock()
         self.db.documents.find_one = AsyncMock(return_value=None)
+        self.enterContext(patch("api.benchmarks.save_pdf", new_callable=AsyncMock))
         await self.enterAsyncContext(app.router.lifespan_context(app))
         self.client = await self.enterAsyncContext(
             AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
@@ -383,6 +384,35 @@ class ApiTests(IsolatedAsyncioTestCase):
             self.assertEqual(catalog["models"], ["a", "z"])
             self.assertEqual(catalog["download"]["model"], "example:7b")
 
+    async def test_remove_model_checks_inventory_and_forwards_exact_tag(self):
+        workbench = app.state.workbench
+        with (
+            patch.object(workbench, "installed_models", return_value=["example:7b"]),
+            patch.object(
+                workbench.ollama,
+                "request",
+                return_value=httpx.Response(
+                    200, request=httpx.Request("DELETE", "http://ollama/api/delete")
+                ),
+            ) as ollama,
+        ):
+            missing = await self.client.request(
+                "DELETE", "/v1/models", json={"model": "absent"}
+            )
+            self.assertEqual(missing.status_code, 404)
+            with patch.object(type(workbench), "pulling", True):
+                busy = await self.client.request(
+                    "DELETE", "/v1/models", json={"model": "example:7b"}
+                )
+                self.assertEqual(busy.status_code, 409)
+            deleted = await self.client.request(
+                "DELETE", "/v1/models", json={"model": "example:7b"}
+            )
+            self.assertEqual(deleted.status_code, 204)
+            ollama.assert_awaited_once_with(
+                "DELETE", "/api/delete", json={"model": "example:7b"}
+            )
+
     async def test_benchmark_history_and_metrics_after_stop(self):
         import asyncio
 
@@ -494,6 +524,7 @@ class ApiTests(IsolatedAsyncioTestCase):
         headers = {"Content-Type": "application/pdf"}
         with (
             patch.object(workbench, "model_ready", return_value=True),
+            patch.object(workbench, "installed_models", return_value=["example:7b"]),
             patch.object(workbench, "scan", new_callable=AsyncMock) as scan,
             patch("api.workbench.save_pdf") as save_pdf,
         ):
@@ -508,15 +539,19 @@ class ApiTests(IsolatedAsyncioTestCase):
                     ).status_code,
                     413,
                 )
+            unavailable = await self.client.post(
+                "/v1/scans?model=missing", headers=headers, content=pdf
+            )
+            self.assertEqual(unavailable.status_code, 409)
             response = await self.client.post(
-                "/v1/scans?validate=false&filename=sample.pdf",
+                "/v1/scans?validate=false&filename=sample.pdf&model=example:7b",
                 headers=headers,
                 content=pdf,
             )
             self.assertEqual(response.status_code, 202)
             await workbench.scan_task
         scan_id = response.json()["scan_id"]
-        scan.assert_awaited_once_with(scan_id, pdf, False)
+        scan.assert_awaited_once_with(scan_id, pdf, False, model="example:7b")
         save_pdf.assert_awaited_once_with(self.db, scan_id, pdf)
         self.assertEqual(
             self.db.scans.insert_one.await_args.args[0]["filename"], "sample.pdf"
@@ -570,13 +605,14 @@ class ApiTests(IsolatedAsyncioTestCase):
                 "source_id": "source",
                 "doc_id": "document",
                 "filename": "tariff.pdf",
+                "model": "example:7b",
                 "document_map": [section],
             }
         )
         self.db.scans.insert_one = AsyncMock()
         headers = {"Content-Type": "application/json"}
         with (
-            patch.object(workbench, "model_ready", return_value=True),
+            patch.object(workbench, "installed_models", return_value=["example:7b"]),
             patch.object(workbench, "scan", new_callable=AsyncMock) as scan,
             patch("api.workbench.load_pdf", return_value=b"%PDF-") as load,
         ):
@@ -597,7 +633,9 @@ class ApiTests(IsolatedAsyncioTestCase):
             await workbench.scan_task
         retry_id = response.json()["scan_id"]
         load.assert_awaited_once_with(self.db, "source")
-        scan.assert_awaited_once_with(retry_id, b"%PDF-", False, section)
+        scan.assert_awaited_once_with(
+            retry_id, b"%PDF-", False, section, model="example:7b"
+        )
         self.assertEqual(
             self.db.scans.insert_one.await_args.args[0]["parent_scan_id"], "original"
         )
@@ -618,3 +656,170 @@ class ApiTests(IsolatedAsyncioTestCase):
         self.assertEqual(
             (await self.client.put(route, json={"approved": False})).status_code, 409
         )
+
+    async def test_comparison_uploads_and_scores_an_optional_reference(self):
+        workbench = app.state.workbench
+        self.db.benchmarks.insert_one = AsyncMock()
+        self.db.benchmarks.update_one = AsyncMock()
+        self.db.scans.insert_one = AsyncMock()
+        reference = b'{"schedules":[{"schedule_name":"Residential","schedule_code":"RS","charges":[{"type":"customer","value":1}]}]}'
+        files = {
+            "pdf": ("rate.pdf", b"%PDF-fixture", "application/pdf"),
+            "golden": ("expected.json", reference, "application/json"),
+        }
+        with (
+            patch.object(workbench, "installed_models", return_value=["a", "b"]),
+            patch.object(workbench, "scan", new_callable=AsyncMock),
+        ):
+            missing = await self.client.post(
+                "/v1/benchmarks?model=a&model=b", files={"pdf": files["pdf"]}
+            )
+            self.assertEqual(missing.status_code, 422)
+            invalid = await self.client.post(
+                "/v1/benchmarks?model=a&model=b",
+                files={
+                    **files,
+                    "golden": ("bad.json", b"{}", "application/json"),
+                },
+            )
+            self.assertIn("Invalid golden record", invalid.json()["detail"])
+            valid = await self.client.post(
+                "/v1/benchmarks?model=a&model=b", files=files
+            )
+            self.assertEqual(valid.status_code, 202)
+            await workbench.scan_task
+
+        record = self.db.benchmarks.insert_one.await_args.args[0]
+        self.assertEqual(record["golden_filename"], "expected.json")
+        record["status"] = "completed"
+        self.db.benchmarks.find_one = AsyncMock(return_value=record)
+        self.db.scans.find.return_value.to_list = AsyncMock(
+            return_value=[
+                {
+                    "model": "a",
+                    "status": "completed",
+                    "completed": 1,
+                    "total": 1,
+                    "results": [
+                        {
+                            "schedules": [
+                                {
+                                    "schedule_name": "Residential",
+                                    "schedule_code": "RS",
+                                    "eligibility": {"summary": ""},
+                                    "charges": [{"type": "customer", "value": 1}],
+                                    "citations": [],
+                                    "validation": {"status": "passed", "issues": []},
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ]
+        )
+        comparison = (await self.client.get(f"/v1/benchmarks/{record['_id']}")).json()
+        self.assertEqual(comparison["runs"][0]["reference"]["charges_matched"], 1)
+        self.assertNotIn("golden_record", comparison)
+
+    async def test_pairwise_endpoint_and_participant_confirmation(self):
+        workbench = app.state.workbench
+        self.db.benchmarks.find_one = AsyncMock(
+            return_value={
+                "_id": "comparison",
+                "models": ["one", "two", "other-participant"],
+                "source_id": "pdf",
+                "status": "completed",
+            }
+        )
+        self.db.scans.find.return_value.to_list = AsyncMock(
+            return_value=[
+                {
+                    "model": model,
+                    "status": "completed",
+                    "results": [
+                        {
+                            "page_start": 1,
+                            "page_end": 1,
+                            "schedules": [
+                                {
+                                    "schedule_name": "Residential",
+                                    "schedule_code": "RS",
+                                    "eligibility": {"summary": ""},
+                                    "charges": [{"type": "customer", "value": amount}],
+                                    "citations": [],
+                                }
+                            ],
+                        }
+                    ],
+                }
+                for model, amount in [("one", 1), ("two", 2)]
+            ]
+        )
+        base = "/v1/benchmarks/comparison"
+        self.assertEqual(
+            (await self.client.get(base + "/differences?a=one&b=one")).status_code,
+            422,
+        )
+        response = await self.client.get(base + "/differences?a=one&b=two")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["has_pdf"])
+        [row] = response.json()["rows"]
+        self.assertEqual(row["a"]["value"], 1)
+        request = {
+            "a": "one",
+            "b": "two",
+            "difference_id": row["id"],
+            "judge_model": "other-participant",
+        }
+        response = await self.client.post(base + "/judge", json=request)
+        self.assertEqual(response.status_code, 409)
+
+        reply = httpx.Response(
+            200,
+            request=httpx.Request("POST", "http://ollama/api/generate"),
+            json={
+                "response": '{"verdict":"a_supported","explanation":"Amount matches","page":1,"quote":"$1 per day"}'
+            },
+        )
+        with (
+            patch.object(
+                workbench,
+                "installed_models",
+                return_value=["other-participant", "independent"],
+            ),
+            patch("api.benchmarks.load_pdf", return_value=b"%PDF-"),
+            patch(
+                "api.benchmarks.read_pdf_pages",
+                return_value=["Customer charge $1 per day"],
+            ),
+            patch.object(workbench.ollama, "post", return_value=reply) as post,
+        ):
+            approved = await self.client.post(
+                base + "/judge", json={**request, "acknowledge_participant": True}
+            )
+            self.assertEqual(approved.json()["verdict"], "a_supported")
+            self.assertTrue(approved.json()["participant"])
+            independent = await self.client.post(
+                base + "/judge", json={**request, "judge_model": "independent"}
+            )
+            self.assertFalse(independent.json()["participant"])
+            self.assertEqual(post.await_args.kwargs["json"]["model"], "independent")
+            self.assertNotIn(
+                "other-participant", post.await_args.kwargs["json"]["prompt"]
+            )
+            missing = await self.client.post(
+                base + "/judge",
+                json={
+                    **request,
+                    "judge_model": "independent",
+                    "difference_id": "missing",
+                },
+            )
+            self.assertEqual(missing.status_code, 404)
+
+    async def test_older_comparison_pdf_is_unavailable(self):
+        self.db.benchmarks.find_one = AsyncMock(
+            return_value={"_id": "older", "models": ["one", "two"]}
+        )
+        response = await self.client.get("/v1/benchmarks/older/pdf")
+        self.assertEqual(response.status_code, 404)
