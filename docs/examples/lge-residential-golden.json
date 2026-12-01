@@ -1,0 +1,14 @@
+{
+  "complete_document": true,
+  "schedules": [
+    {
+      "schedule_name": "Standard Rate RS",
+      "schedule_code": "RS",
+      "service_phase": 1,
+      "charges": [
+        {"type": "customer", "value": 0.45, "unit": "per day"},
+        {"type": "energy", "value": 0.10838, "unit": "per kWh"}
+      ]
+    }
+  ]
+}
