@@ -33,6 +33,9 @@ installed models, and `just logs-ollama` to follow inference logs. Run
 
 ## Review a scan
 
+Follow the [first-scan walkthrough](docs/first-scan.md) to verify charges
+and investigate a validation finding on a one-page LG&E tariff excerpt.
+
 RateScan maps the PDF using index entries, printed sheet numbers, and page
 headings. It flags unresolved ranges and still attempts extraction on those
 pages. Automated validation is enabled by default. It checks cited amounts
@@ -55,6 +58,9 @@ may lack a stored PDF. If the API restarts during a scan, saved results
 remain available and you can upload the PDF again to retry.
 
 ## Compare extraction models
+
+The [model comparison guide](docs/model-comparison.md) includes a verified
+golden record and examples of how to interpret the scores.
 
 In **Model Administration**, choose two to four installed models under
 **Model comparison**, upload a PDF, and start the comparison. RateScan runs
@@ -80,6 +86,14 @@ model** can evaluate an individual difference using excerpts from the saved
 PDF. Confirm the selection if the judge participated in the comparison.
 Judge verdicts are advisory. Older comparisons without a saved PDF can
 display differences and need a rerun to enable judging.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| No installed model appears under **Scans** | Download a model in **Model Administration** and wait for it to finish. Run `just ollama-list` or `docker compose exec -T ollama ollama list` to check what is installed. |
+| The PDF has no selectable text | Try selecting and copying a charge from the PDF. If the page is an image, use a text-based source or run OCR before uploading it. |
+| The scan was interrupted after an API restart | Check that [API readiness](http://localhost:8000/readyz) succeeds, then upload the PDF again. Open the earlier scan in history to review any saved results. |
 
 ## API and development
 
