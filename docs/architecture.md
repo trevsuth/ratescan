@@ -1,20 +1,25 @@
 # RateScan architecture
 
 RateScan extracts structured utility rates from text-based tariff PDFs. It
-keeps page citations, the prompt version, and the selected model with the
-results so users can check the extracted values against the source.
+records available page citations, the prompt version, and the selected model
+so reviewers can check extracted values against the source. See the
+[README](../README.md) for setup and workbench instructions.
 
 ## Running services
 
-Docker Compose starts the React workbench, FastAPI, MongoDB, and Ollama. The
-workbench sends requests to FastAPI through its frontend service. FastAPI
-manages uploads, scanning, review, and comparison runs. Ollama performs model
-inference, and MongoDB stores scan data.
+Docker Compose starts four services.
 
-The API runs one scan or model comparison at a time in its own process. Scan
-progress and saved results remain available after an API restart. An in-flight
-scan is marked interrupted, and recovery currently requires starting another
-scan.
+| Service | Responsibility |
+| --- | --- |
+| React and Nginx | Serve the workbench on port 3000 and forward `/api/` requests to FastAPI. |
+| FastAPI | Accept uploads, coordinate inference, expose progress, and handle comparison and review requests. |
+| MongoDB | Store document metadata, scan and comparison records, and source PDFs in GridFS. |
+| Ollama | Manage the local model library and run extraction and judge prompts. |
+
+A single API process coordinates one scan or model comparison at a time.
+Progress and saved results remain available after restart. An in-flight run
+is reported as interrupted when the API stops tracking it. To retry, start
+a new run with the PDF.
 
 ## Scan workflow
 
@@ -29,11 +34,40 @@ scan.
 4. Users review the source PDF and parsed schedules side by side. Corrections
    create new schedule revisions, and approvals apply to a specific revision.
 
-The `documents` collection stores upload metadata keyed by content hash.
-The `scans` collection stores progress, the document map, results, and review
-history. Model comparisons use the same extraction pipeline and validation
-settings for each model. The `benchmarks` collection stores comparison
-metadata and links the model runs by comparison ID.
+## Storage and review
+
+| Storage | Contents |
+| --- | --- |
+| `documents` | Scan upload metadata keyed by the PDF's SHA-256 content hash. |
+| `scans` | Progress, document maps, extracted schedules, validation findings, and review history. |
+| `benchmarks` | Comparison settings, optional golden record, PDF reference for new comparisons, and comparison metadata. Per-model scan records carry the comparison ID. |
+| GridFS | Source PDF bytes. Range retries share the original source reference. |
+
+The API serves retained PDFs with byte-range support for the browser viewer.
+Some older records predate PDF retention and can still display saved results.
+A charge correction creates a new schedule revision, while the earlier
+revision and its review history remain available.
+
+## Model comparisons
+
+Comparisons run two to four installed models sequentially against the same
+document with shared extraction settings. Diagnostic counts describe what
+each run returned and flagged. A golden record provides verified expected
+values for scoring.
+
+- Schedules match by normalized code or an unambiguous normalized name
+  fallback. Charge matching counts duplicate rows individually and checks
+  type, value, unit, effective phase, linked periods and windows, and tiers.
+- A subset reference counts reported charges within matched schedules.
+  A complete-document reference also counts reported schedules and charges
+  outside the reference.
+- Pairwise review aligns schedules and groups charges by type, phase, and
+  linked periods. It pairs exact rows first and displays ambiguous
+  remaining rows separately.
+- The judge receives anonymized sides and excerpts from cited PDF pages.
+  RateScan checks the returned quotes against those excerpts and marks
+  unsupported verdicts uncertain. Judging leaves reference scores and human
+  approvals intact.
 
 ## Planned restart recovery
 
