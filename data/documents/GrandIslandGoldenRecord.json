@@ -1,0 +1,445 @@
+{
+  "complete_document": false,
+  "schedules": [
+    {
+      "schedule_name": "Residential Service",
+      "schedule_code": "010",
+      "service_phase": 1,
+      "periods": [
+        {
+          "name": "Summer",
+          "windows": [
+            {
+              "season": "Summer",
+              "months": [
+                6,
+                7,
+                8,
+                9,
+                10
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Winter",
+          "windows": [
+            {
+              "season": "Winter",
+              "months": [
+                11,
+                12,
+                1,
+                2,
+                3,
+                4,
+                5
+              ]
+            }
+          ]
+        }
+      ],
+      "charges": [
+        {
+          "type": "customer",
+          "value": 14.0,
+          "unit": "per month"
+        },
+        {
+          "type": "energy",
+          "value": null,
+          "unit": "per kWh",
+          "applicability": {
+            "periods": [
+              "Summer"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_kwh": 300,
+              "value": 0.099
+            },
+            {
+              "up_to_kwh": null,
+              "value": 0.079
+            }
+          ]
+        },
+        {
+          "type": "energy",
+          "value": null,
+          "unit": "per kWh",
+          "applicability": {
+            "periods": [
+              "Winter"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_kwh": 300,
+              "value": 0.099
+            },
+            {
+              "up_to_kwh": null,
+              "value": 0.061
+            }
+          ]
+        },
+        {
+          "type": "minimum_bill",
+          "value": 14.0,
+          "unit": "per month"
+        },
+        {
+          "type": "power_cost_adjustment",
+          "value": null,
+          "unit": "per kWh"
+        },
+        {
+          "type": "city_dividend",
+          "value": 5.0,
+          "unit": "percent of total bill"
+        }
+      ]
+    },
+    {
+      "schedule_name": "Single-Phase Commercial Service",
+      "schedule_code": "030",
+      "service_phase": 1,
+      "charges": [
+        {
+          "type": "customer",
+          "value": 19.0,
+          "unit": "per month"
+        },
+        {
+          "type": "energy",
+          "value": null,
+          "unit": "per kWh",
+          "tiers": [
+            {
+              "up_to_kwh": 1000,
+              "value": 0.102
+            },
+            {
+              "up_to_kwh": null,
+              "value": 0.081
+            }
+          ]
+        },
+        {
+          "type": "minimum_bill",
+          "value": 19.0,
+          "unit": "per month"
+        },
+        {
+          "type": "transformer_ownership_discount",
+          "value": 3.0,
+          "unit": "percent of energy billed"
+        },
+        {
+          "type": "primary_metering_discount",
+          "value": 2.0,
+          "unit": "percent of energy billed"
+        },
+        {
+          "type": "power_cost_adjustment",
+          "value": null,
+          "unit": "per kWh"
+        },
+        {
+          "type": "city_dividend",
+          "value": 5.0,
+          "unit": "percent of total bill"
+        }
+      ]
+    },
+    {
+      "schedule_name": "Three-Phase Commercial Service",
+      "schedule_code": "050",
+      "service_phase": 3,
+      "periods": [
+        {
+          "name": "Summer",
+          "windows": [
+            {
+              "season": "Summer",
+              "months": [
+                6,
+                7,
+                8,
+                9,
+                10
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Winter",
+          "windows": [
+            {
+              "season": "Winter",
+              "months": [
+                11,
+                12,
+                1,
+                2,
+                3,
+                4,
+                5
+              ]
+            }
+          ]
+        }
+      ],
+      "charges": [
+        {
+          "type": "customer",
+          "value": 33.0,
+          "unit": "per month"
+        },
+        {
+          "type": "energy",
+          "value": null,
+          "unit": "per kWh",
+          "applicability": {
+            "periods": [
+              "Summer"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_kwh": 1000,
+              "value": 0.105
+            },
+            {
+              "up_to_kwh": 5000,
+              "value": 0.09
+            },
+            {
+              "up_to_kwh": null,
+              "value": 0.087
+            }
+          ]
+        },
+        {
+          "type": "energy",
+          "value": null,
+          "unit": "per kWh",
+          "applicability": {
+            "periods": [
+              "Winter"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_kwh": 500,
+              "value": 0.105
+            },
+            {
+              "up_to_kwh": 1500,
+              "value": 0.09
+            },
+            {
+              "up_to_kwh": null,
+              "value": 0.083
+            }
+          ]
+        },
+        {
+          "type": "minimum_bill_horsepower_rate",
+          "value": 0.75,
+          "unit": "per connected HP"
+        },
+        {
+          "type": "transformer_ownership_discount",
+          "value": 3.0,
+          "unit": "percent of energy billed"
+        },
+        {
+          "type": "primary_metering_discount",
+          "value": 2.0,
+          "unit": "percent of energy billed"
+        },
+        {
+          "type": "power_cost_adjustment",
+          "value": null,
+          "unit": "per kWh"
+        },
+        {
+          "type": "city_dividend",
+          "value": 5.0,
+          "unit": "percent of total bill"
+        }
+      ]
+    },
+    {
+      "schedule_name": "Three-Phase Power Service",
+      "schedule_code": "100",
+      "service_phase": 3,
+      "periods": [
+        {
+          "name": "Summer",
+          "windows": [
+            {
+              "season": "Summer",
+              "months": [
+                6,
+                7,
+                8,
+                9,
+                10
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Winter",
+          "windows": [
+            {
+              "season": "Winter",
+              "months": [
+                11,
+                12,
+                1,
+                2,
+                3,
+                4,
+                5
+              ]
+            }
+          ]
+        }
+      ],
+      "charges": [
+        {
+          "type": "customer",
+          "value": 400.0,
+          "unit": "per month"
+        },
+        {
+          "type": "demand",
+          "value": null,
+          "unit": "per kW",
+          "applicability": {
+            "periods": [
+              "Summer"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_kw": 5000,
+              "value": 15.4
+            },
+            {
+              "up_to_kw": null,
+              "value": 12.25
+            }
+          ]
+        },
+        {
+          "type": "demand",
+          "value": null,
+          "unit": "per kW",
+          "applicability": {
+            "periods": [
+              "Winter"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_kw": 5000,
+              "value": 11.0
+            },
+            {
+              "up_to_kw": null,
+              "value": 7.8
+            }
+          ]
+        },
+        {
+          "type": "energy",
+          "value": null,
+          "unit": "per kWh",
+          "applicability": {
+            "periods": [
+              "Summer"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_hours_of_demand": 450,
+              "value": 0.051
+            },
+            {
+              "up_to_hours_of_demand": null,
+              "value": 0.042
+            }
+          ]
+        },
+        {
+          "type": "energy",
+          "value": null,
+          "unit": "per kWh",
+          "applicability": {
+            "periods": [
+              "Winter"
+            ]
+          },
+          "tiers": [
+            {
+              "up_to_hours_of_demand": 450,
+              "value": 0.048
+            },
+            {
+              "up_to_hours_of_demand": null,
+              "value": 0.038
+            }
+          ]
+        },
+        {
+          "type": "minimum_bill",
+          "value": 800.0,
+          "unit": "per month"
+        },
+        {
+          "type": "primary_metering_discount",
+          "value": 3.0,
+          "unit": "percent of energy billed"
+        },
+        {
+          "type": "transformer_ownership_discount",
+          "value": 5.0,
+          "unit": "percent of demand billed"
+        },
+        {
+          "type": "power_cost_adjustment",
+          "value": null,
+          "unit": "per kWh"
+        },
+        {
+          "type": "city_dividend",
+          "value": 5.0,
+          "unit": "percent of total bill"
+        }
+      ]
+    },
+    {
+      "schedule_name": "Area Floodlighting",
+      "schedule_code": "114",
+      "service_phase": null,
+      "charges": [
+        {
+          "type": "lighting",
+          "value": 0.76,
+          "unit": "per watt per year"
+        },
+        {
+          "type": "city_dividend",
+          "value": 5.0,
+          "unit": "percent of total bill"
+        }
+      ]
+    }
+  ]
+}

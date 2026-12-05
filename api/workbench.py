@@ -22,19 +22,20 @@ from pymongo.errors import PyMongoError
 from pypdf.errors import PdfReadError
 
 from api.extraction import (
+    DEFAULT_PDF_PARSER,
     PROMPT_VERSION,
     ExtractionPayload,
+    PdfParser,
     build_prompt,
     collapse_ws,
     now_iso,
     read_pdf_pages,
 )
-
 from api.tariffs import (
-    document_map,
-    extraction_ranges,
     assemble_schedules,
     code_key,
+    document_map,
+    extraction_ranges,
     validate_schedule,
 )
 
@@ -133,7 +134,16 @@ class Workbench:
     async def update_scan(self, scan_id, **fields):
         await self.db.scans.update_one({"_id": scan_id}, {"$set": fields})
 
-    async def scan(self, scan_id, pdf, validate=True, target=None, *, model=MODEL):
+    async def scan(
+        self,
+        scan_id,
+        pdf,
+        validate=True,
+        target=None,
+        *,
+        model=MODEL,
+        parser: PdfParser = DEFAULT_PDF_PARSER,
+    ):
         started = perf_counter()
 
         async def finish(status, **fields):
@@ -151,6 +161,8 @@ class Workbench:
                 read_pdf_pages,
                 BytesIO(pdf),
                 max_pages=MAX_PAGES,
+                parser=parser,
+                job_id=scan_id,
                 page_range=(target["page_start"], target["page_end"])
                 if target
                 else None,
@@ -427,7 +439,12 @@ async def require_scan_model(workbench, model):
 
 
 @router.post("/scans", status_code=202)
-async def start_scan(request: Request, validate: bool = True, model: str = MODEL):
+async def start_scan(
+    request: Request,
+    validate: bool = True,
+    model: str = MODEL,
+    parser: PdfParser = DEFAULT_PDF_PARSER,
+):
     if request.headers.get("content-type", "").split(";")[0] != "application/pdf":
         raise HTTPException(415, "Upload a PDF file.")
     workbench = request.app.state.workbench
@@ -454,6 +471,7 @@ async def start_scan(request: Request, validate: bool = True, model: str = MODEL
                 "doc_id": doc_id,
                 "filename": upload_filename(request),
                 "model": model,
+                "parser": parser,
                 "prompt_version": PROMPT_VERSION,
                 "source_id": scan_id,
                 "validation_enabled": validate,
@@ -464,7 +482,9 @@ async def start_scan(request: Request, validate: bool = True, model: str = MODEL
                 "results": [],
             }
         )
-        workbench.launch(scan_id, workbench.scan(scan_id, pdf, validate, model=model))
+        workbench.launch(
+            scan_id, workbench.scan(scan_id, pdf, validate, model=model, parser=parser)
+        )
         return {"scan_id": scan_id}
 
 
@@ -620,6 +640,7 @@ async def retry_schedule(
         if target is None:
             raise HTTPException(404, "Mapped range not found.")
         model = original.get("model") or MODEL
+        parser = original.get("parser", "pypdf")
         await require_scan_model(workbench, model)
         source_id = original.get("source_id", scan_id)
         pdf = await load_pdf(workbench.db, source_id)
@@ -632,6 +653,7 @@ async def retry_schedule(
                 "doc_id": original["doc_id"],
                 "filename": original["filename"],
                 "model": model,
+                "parser": parser,
                 "prompt_version": PROMPT_VERSION,
                 "validation_enabled": validate,
                 "created_at": now_iso(),
@@ -642,7 +664,8 @@ async def retry_schedule(
             }
         )
         workbench.launch(
-            retry_id, workbench.scan(retry_id, pdf, validate, target, model=model)
+            retry_id,
+            workbench.scan(retry_id, pdf, validate, target, model=model, parser=parser),
         )
         return {"scan_id": retry_id}
 

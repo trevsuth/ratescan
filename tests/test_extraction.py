@@ -15,10 +15,15 @@ class PdfExtractionTests(TestCase):
             read_pdf_pages(str(SAMPLE), max_pages=1)
         with self.assertRaisesRegex(ValueError, "outside"):
             read_pdf_pages(str(SAMPLE), page_range=(0, 1))
-        pages = read_pdf_pages(str(SAMPLE), page_range=(5, 5))
+        with self.assertLogs("uvicorn.error.ratescan.pdf", level="DEBUG") as logs:
+            pages = read_pdf_pages(str(SAMPLE), page_range=(5, 5), job_id="retry")
         self.assertIn("Basic Service Charge", pages[4])
         self.assertFalse(pages[3])
         self.assertFalse(pages[5])
+        self.assertIn("job=retry parser=pypdf pages=5–5", logs.output[0])
+        self.assertIn("readable_pages=1", logs.output[1])
+        self.assertIn("counts={5:", logs.output[2])
+        self.assertNotIn("Basic Service Charge", "\n".join(logs.output))
 
     def test_unreadable_page_does_not_shift_later_pages(self):
         reader = Mock(
