@@ -67,6 +67,10 @@ In **Model Administration**, choose two to four installed models under
 the models sequentially with the same input, prompt settings, and validation.
 
 Scans and model comparisons offer the same **PDF parser** options.
+See the [PDF parsing guide](docs/pdf-parsing.md) for how RateScan reads pages,
+maps schedules, validates extracted rates, and scores comparisons.
+Select **Commodity** on either form to limit extraction to Power, Natural gas,
+Sewer, or Water. The default is **All commodities**.
 **Docling** is the default and reconstructs the layout and tables of text-based
 PDFs. It downloads its layout and table models on first use. **MarkItDown**
 converts each page to Markdown, and **pypdf** extracts plain text.
@@ -74,6 +78,9 @@ RateScan preserves the original PDF page numbers for citations with all three.
 Use `docker compose logs -f api` to see parser timing, readable page counts,
 empty pages, and parse failures by job ID. Uvicorn's `--log-level debug`
 adds per-page character counts.
+When several clearly numbered schedules share a page, RateScan extracts them
+separately and keeps their original PDF page numbers. The document map lets
+you retry each of those schedules individually.
 
 Comparison history reports elapsed time, excerpts attempted and planned,
 extraction errors, validation findings, unresolved ranges, schedule and charge
@@ -87,6 +94,18 @@ comparison form. A subset reference scores its listed schedules and counts
 every reported charge within those schedules. Set `complete_document` to
 `true` when the reference covers the entire PDF so the counts also include
 extra schedules and charges elsewhere in the document.
+
+Use `limit`, `basis`, and `value` for each tier. A `bounded` tier has a cumulative
+`upper_bound`. An `open_ended` tier omits the bound. The basis is the quantity measured,
+such as `kWh`, and the charge unit is its billing basis, such as `per kWh`.
+The comparison reports numeric rate, tier boundary, and charge period matches
+independently alongside exact charge matches.
+
+When reviewing more tariffs, note recurring ambiguities and save representative
+examples. Add schema constraints when the source gives a clear answer and the
+constraint addresses a repeated or billing-significant error. Check each change
+against tariffs that express the same rule differently, such as billing months,
+calendar dates, and time-of-use windows.
 
 Open a finished comparison, choose **Model A** and **Model B** with completed
 or partial results, and select **Show differences**. A golden record adds

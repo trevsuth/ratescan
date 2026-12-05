@@ -2,6 +2,7 @@
 
 import json
 import re
+from calendar import month_name
 
 from api.extraction import (
     Charge,
@@ -28,13 +29,111 @@ PHASE_PRICE = re.compile(
 )
 MAIN_CHARGE = re.compile(r"\bbasic service charge per day\b", re.IGNORECASE)
 CHAR_BUDGET = 12500
+NUMBERED_HEADING = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?(\d{2,5}),[ \t]+"
+    r"([A-Z][A-Z &/()-]*?)(,[ \t]*(?i:continued))?[ \t]*$"
+)
+SHARED_ELECTRIC_DIVIDEND = re.compile(
+    r"(?i)(?:#{1,6}[ \t]+)?\bCity Dividend for Utility Ownership\s+"
+    r"All electric services\b"
+)
+MONTH_NUMBERS = {
+    name.casefold(): index for index, name in enumerate(month_name) if name
+}
+SEASON_MONTH_HEADING = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(spring|summer|fall|autumn|winter)"
+    r"(?:[ \t]+rate)?[ \t]*\(([a-z]+)[ \t]*[-–—][ \t]*([a-z]+)\)[ \t]*$"
+)
 
 
-def document_map(pages):
+def printed_season_months(pages, start, end):
+    seasons = {}
+    for page in pages[start : end + 1]:
+        for season, first, last in SEASON_MONTH_HEADING.findall(page):
+            first = MONTH_NUMBERS.get(first.casefold())
+            last = MONTH_NUMBERS.get(last.casefold())
+            if first and last:
+                count = (last - first) % 12 + 1
+                months = frozenset((first - 1 + step) % 12 + 1 for step in range(count))
+                seasons.setdefault(season.casefold(), set()).add(months)
+    return {
+        season: ranges.pop() for season, ranges in seasons.items() if len(ranges) == 1
+    }
+
+
+def numbered_schedule_excerpts(page):
+    """Split an unambiguous page of numbered schedule headings."""
+    headings = list(NUMBERED_HEADING.finditer(page))
+    if not headings or headings[0][3] or headings[0].start() > 500:
+        return {}
+    starts = {}
+    previous = None
+    for heading in headings:
+        code = heading[1]
+        if heading[3]:
+            if code != previous:
+                return {}
+            continue
+        if code in starts:
+            return {}
+        starts[code] = heading.start()
+        previous = code
+    if len(starts) < 2:
+        return {}
+
+    preamble = page[: headings[0].start()].strip()
+    dividend = SHARED_ELECTRIC_DIVIDEND.search(page, headings[-1].end())
+    end = dividend.start() if dividend else len(page)
+    shared = page[end:].strip()
+    excerpts = {}
+    for code, start, stop in zip(
+        starts, starts.values(), [*list(starts.values())[1:], end]
+    ):
+        excerpts[code] = "\n\n".join(
+            filter(None, (preamble, page[start:stop].strip(), shared))
+        )
+    return excerpts
+
+
+def document_map(pages, *, excluded_pages=()):
     """Account for every page and group consecutive repeated schedule headings."""
     starts = index_evidence(pages)
     ranges = []
     for number, page in enumerate(pages, 1):
+        if number in excluded_pages:
+            ranges.append(
+                {
+                    "kind": "non_schedule",
+                    "code": None,
+                    "page_start": number,
+                    "page_end": number,
+                    "boundary_note": "Outside selected commodity.",
+                }
+            )
+            continue
+        numbered = numbered_schedule_excerpts(page)
+        next_heading = (
+            NUMBERED_HEADING.search(pages[number])
+            if numbered and number < len(pages)
+            else None
+        )
+        if (
+            numbered
+            and not starts.get(number)
+            and not CONTENTS.search(page)
+            and not (next_heading and next_heading[1] in numbered)
+        ):
+            ranges.extend(
+                {
+                    "kind": "schedule",
+                    "code": code,
+                    "page_start": number,
+                    "page_end": number,
+                    "split_by_schedule": True,
+                }
+                for code in numbered
+            )
+            continue
         headings = list(
             dict.fromkeys(
                 re.sub(r"\s*-\s*", "-", match[2].strip())
@@ -78,6 +177,7 @@ def document_map(pages):
             and last["code"] == code
             and len(headings) < 2
             and not last.get("headings")
+            and not last.get("split_by_schedule")
         ):
             last["page_end"] = number
         else:
@@ -108,12 +208,16 @@ def document_map(pages):
             and following
             and previous["kind"] == following["kind"] == "schedule"
             and previous["code"] == following["code"]
+            and not previous.get("split_by_schedule")
+            and not following.get("split_by_schedule")
         ):
             previous["page_end"] = section["page_end"]
         elif (
             previous
             and previous["kind"] == section["kind"] == "schedule"
             and previous["code"] == section["code"]
+            and not previous.get("split_by_schedule")
+            and not section.get("split_by_schedule")
         ):
             previous["page_end"] = section["page_end"]
         else:
@@ -203,8 +307,14 @@ def validate_schedule(data, pages, start, end, *, reconcile_rows=True):
         ):
             issues.append(f"{cite.field}: quote not found on PDF page {cite.page}.")
     periods = {period.name.casefold(): period for period in schedule.periods}
+    seasonal_months = printed_season_months(pages, start, end)
     for index, charge in enumerate(schedule.charges):
         path = f"charges[{index}].value"
+        if any(
+            isinstance(tier, dict) and tier.get("limit") == "open_ended"
+            for tier in (charge.tiers or [])[:-1]
+        ):
+            issues.append(f"charges[{index}].tiers: an open-ended tier must be last.")
         amount_cites = [cite for cite in schedule.citations if cite.field == path]
         if charge.value is not None:
             if not amount_cites:
@@ -221,17 +331,33 @@ def validate_schedule(data, pages, start, end, *, reconcile_rows=True):
                     f"{path}: the cited text does not contain the extracted amount."
                 )
         names = charge.applicability.periods
-        if charge.structure in {"tou", "seasonal"} and not names:
+        if not names and (
+            charge.structure in {"tou", "seasonal"}
+            or (seasonal_months and charge.type.casefold() == "energy" and charge.tiers)
+        ):
             issues.append(f"{path}: no TOU or seasonal period assigned.")
         for name in names:
             period = periods.get(name.casefold())
             if period is None or not period.windows:
                 issues.append(f"{path}: incomplete applicability for {name}.")
+            if period:
+                season = re.match(r"\w+", period.name.casefold())
+                expected_months = seasonal_months.get(season[0]) if season else None
+                if (
+                    expected_months
+                    and {month for window in period.windows for month in window.months}
+                    != expected_months
+                ):
+                    issues.append(
+                        f"{path}: {name} must list the months printed in the tariff."
+                    )
     for period in schedule.periods:
         for window in period.windows:
             if window.source is None:
                 issues.append(f"{period.name}: missing period citation.")
-            if window.start is None or window.end is None:
+            if not window.is_month_only() and (
+                window.start is None or window.end is None
+            ):
                 issues.append(f"{period.name}: missing start or end time.")
     return {"status": "issues" if issues else "passed", "issues": issues}
 
@@ -444,6 +570,11 @@ def assemble_schedules(fragments, section, pages):
     start, end = section["page_start"] - 1, section["page_end"] - 1
     if expected in assembled:
         primary = assembled[expected]
+        if section.get("split_by_schedule") and not primary.schedule_code:
+            primary.schedule_code = section["code"]
+            primary.citations.append(
+                Citation(field="schedule_code", page=start + 1, snippet=section["code"])
+            )
         preserve_phase_charges(primary, pages, start, end)
         preserve_base_peak_periods(primary, pages, start, end)
     return [item.model_dump() for item in assembled.values()]

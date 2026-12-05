@@ -4,6 +4,7 @@ import './styles.css';
 import { api, usePoll } from './api.js';
 import { Benchmark } from './benchmark.jsx';
 import { PdfParserSelect, parserLabel } from './pdf-parser.jsx';
+import { CommoditySelect, commodityLabel } from './commodity.jsx';
 
 const active = new Set(['queued', 'reading', 'mapping', 'extracting']);
 const statuses = {
@@ -239,7 +240,9 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
     setRetrying(true);
     setRetryError('');
     try {
-      const result = await api(`/scans/${scan.scan_id}/retry?page_start=${section.page_start}&validate=${validate}`, {
+      const query = new URLSearchParams({ page_start: section.page_start, validate });
+      if (section.split_by_schedule) query.set('schedule_code', section.code);
+      const result = await api(`/scans/${scan.scan_id}/retry?${query}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
       });
       onRetry(result.scan_id);
@@ -278,7 +281,7 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
   return (
     <div className="scan-result">
       <div className="section-title"><h3>{scan.filename}</h3><Status value={scan.status}>{statuses[scan.status]}</Status></div>
-      <p className="meta">PDF parser · {parserLabel(scan.parser)}</p>
+      <p className="meta">PDF parser · {parserLabel(scan.parser)} · {commodityLabel(scan.commodity)}</p>
       <p className="meta">{scan.model} · {new Date(scan.created_at).toLocaleString()}{scan.parent_scan_id && ' · Range retry'}</p>
       {!running && !confirmDelete && <button type="button" className="text-button danger-text"
         onClick={() => setConfirmDelete(true)}>Delete scan</button>}
@@ -306,11 +309,11 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
         <summary>Document map · {scan.parent_scan_id ? 'Selected range' : `${scan.page_count} pages`}{unresolved.length > 0 && ` · ${unresolved.length} unresolved ranges`}</summary>
         <div className="table-wrap"><table>
           <thead><tr><th>PDF pages</th><th>Classification</th><th>Action</th></tr></thead>
-          <tbody>{scan.document_map.map(section => <tr key={section.page_start}>
+          <tbody>{scan.document_map.map(section => <tr key={`${section.page_start}:${section.code || ''}`}>
             <td><button type="button" className="text-button" onClick={() => setPage(section.page_start)}>{section.page_start}–{section.page_end}</button></td>
-            <td>{section.kind === 'schedule' ? [section.code, section.index_start && 'Index matched'].filter(Boolean).join(' · ') : section.kind === 'non_schedule' ? 'Non-schedule' : ['Unresolved', section.code, section.headings?.join(', '), section.boundary_note].filter(Boolean).join(' · ')}</td>
+            <td>{section.kind === 'schedule' ? [section.code, section.index_start && 'Index matched'].filter(Boolean).join(' · ') : section.kind === 'non_schedule' ? section.boundary_note || 'Non-schedule' : ['Unresolved', section.code, section.headings?.join(', '), section.boundary_note].filter(Boolean).join(' · ')}</td>
             <td>{section.kind !== 'non_schedule' && scan.source_id && <button type="button" className="text-button" disabled={!canRetry || running || retrying}
-              onClick={() => { void retry(section); }}>Retry range</button>}</td>
+              onClick={() => { void retry(section); }}>{section.split_by_schedule ? 'Retry schedule' : 'Retry range'}</button>}</td>
           </tr>)}</tbody>
         </table></div>
       </details>}
@@ -319,7 +322,7 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
         <ul>{scan.coverage_validation.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>
       </details>}
       {retryError && <p className="error" role="alert">{retryError}</p>}
-      {results.filter(batch => batch.error).map(batch => <p key={batch.page_start} className="error">Pages {batch.page_start}–{batch.page_end} · {batch.error}</p>)}
+      {results.filter(batch => batch.error).map(batch => <p key={`${batch.page_start}:${batch.schedule_code || ''}`} className="error">{batch.schedule_code && `Schedule ${batch.schedule_code} · `}Pages {batch.page_start}–{batch.page_end} · {batch.error}</p>)}
       <div className="comparison">
         <section className="pdf-pane">
           <div className="section-title"><h3>Source PDF</h3>{scan.source_id && <a href={pdf} target="_blank" rel="noreferrer">Open PDF</a>}</div>
@@ -370,6 +373,7 @@ export function App() {
   const [scan, setScan] = useState(null);
   const [file, setFile] = useState(null);
   const [parser, setParser] = useState('docling');
+  const [commodity, setCommodity] = useState('all');
   const [validate, setValidate] = useState(true);
   const [modelError, setModelError] = useState('');
   const [scanError, setScanError] = useState('');
@@ -411,7 +415,7 @@ export function App() {
     setStarting(true);
     setScanError('');
     try {
-      const query = new URLSearchParams({ filename: file.name, validate, model: selectedModel, parser });
+      const query = new URLSearchParams({ filename: file.name, validate, model: selectedModel, parser, commodity });
       const { scan_id } = await api(`/scans?${query}`, {
         method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: file,
       });
@@ -469,6 +473,7 @@ export function App() {
             <form onSubmit={submit}>
               <label className="file-picker"><Icon name="file" size={18} /><span>{file?.name || 'Choose a PDF'}</span><input aria-label="Choose a rate book PDF" type="file" accept=".pdf,application/pdf" onChange={chooseFile} /></label>
               <PdfParserSelect value={parser} onChange={setParser} />
+              <CommoditySelect value={commodity} onChange={setCommodity} />
               <label className="validation-option"><input type="checkbox" checked={validate} onChange={event => setValidate(event.target.checked)} /> Validate extraction</label>
               <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || !selectedModel || downloading || scanRunning || model?.comparing || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : model?.comparing ? 'Comparison running' : 'Run scan'}</button></div>
             </form>

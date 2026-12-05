@@ -43,7 +43,10 @@
         {
           "type": "customer",
           "value": 14.0,
-          "unit": "per month"
+          "unit": "per month",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "energy",
@@ -52,15 +55,19 @@
           "applicability": {
             "periods": [
               "Summer"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_kwh": 300,
+              "limit": "bounded",
+              "upper_bound": 300,
+              "basis": "kWh",
               "value": 0.099
             },
             {
-              "up_to_kwh": null,
+              "limit": "open_ended",
+              "basis": "kWh",
               "value": 0.079
             }
           ]
@@ -72,15 +79,19 @@
           "applicability": {
             "periods": [
               "Winter"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_kwh": 300,
+              "limit": "bounded",
+              "upper_bound": 300,
+              "basis": "kWh",
               "value": 0.099
             },
             {
-              "up_to_kwh": null,
+              "limit": "open_ended",
+              "basis": "kWh",
               "value": 0.061
             }
           ]
@@ -88,19 +99,29 @@
         {
           "type": "minimum_bill",
           "value": 14.0,
-          "unit": "per month"
+          "unit": "per month",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "power_cost_adjustment",
           "value": null,
-          "unit": "per kWh"
+          "unit": "per kWh",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "city_dividend",
           "value": 5.0,
-          "unit": "percent of total bill"
+          "unit": "percent of total bill",
+          "applicability": {
+            "timing": "all_year"
+          }
         }
-      ]
+      ],
+      "commodity": "power"
     },
     {
       "schedule_name": "Single-Phase Commercial Service",
@@ -110,7 +131,10 @@
         {
           "type": "customer",
           "value": 19.0,
-          "unit": "per month"
+          "unit": "per month",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "energy",
@@ -118,41 +142,63 @@
           "unit": "per kWh",
           "tiers": [
             {
-              "up_to_kwh": 1000,
+              "limit": "bounded",
+              "upper_bound": 1000,
+              "basis": "kWh",
               "value": 0.102
             },
             {
-              "up_to_kwh": null,
+              "limit": "open_ended",
+              "basis": "kWh",
               "value": 0.081
             }
-          ]
+          ],
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "minimum_bill",
           "value": 19.0,
-          "unit": "per month"
+          "unit": "per month",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "transformer_ownership_discount",
           "value": 3.0,
-          "unit": "percent of energy billed"
+          "unit": "percent of energy billed",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "primary_metering_discount",
           "value": 2.0,
-          "unit": "percent of energy billed"
+          "unit": "percent of energy billed",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "power_cost_adjustment",
           "value": null,
-          "unit": "per kWh"
+          "unit": "per kWh",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "city_dividend",
           "value": 5.0,
-          "unit": "percent of total bill"
+          "unit": "percent of total bill",
+          "applicability": {
+            "timing": "all_year"
+          }
         }
-      ]
+      ],
+      "commodity": "power"
     },
     {
       "schedule_name": "Three-Phase Commercial Service",
@@ -196,7 +242,10 @@
         {
           "type": "customer",
           "value": 33.0,
-          "unit": "per month"
+          "unit": "per month",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "energy",
@@ -205,19 +254,25 @@
           "applicability": {
             "periods": [
               "Summer"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_kwh": 1000,
+              "limit": "bounded",
+              "upper_bound": 1000,
+              "basis": "kWh",
               "value": 0.105
             },
             {
-              "up_to_kwh": 5000,
+              "limit": "bounded",
+              "upper_bound": 5000,
+              "basis": "kWh",
               "value": 0.09
             },
             {
-              "up_to_kwh": null,
+              "limit": "open_ended",
+              "basis": "kWh",
               "value": 0.087
             }
           ]
@@ -229,19 +284,25 @@
           "applicability": {
             "periods": [
               "Winter"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_kwh": 500,
+              "limit": "bounded",
+              "upper_bound": 500,
+              "basis": "kWh",
               "value": 0.105
             },
             {
-              "up_to_kwh": 1500,
+              "limit": "bounded",
+              "upper_bound": 1500,
+              "basis": "kWh",
               "value": 0.09
             },
             {
-              "up_to_kwh": null,
+              "limit": "open_ended",
+              "basis": "kWh",
               "value": 0.083
             }
           ]
@@ -249,29 +310,45 @@
         {
           "type": "minimum_bill_horsepower_rate",
           "value": 0.75,
-          "unit": "per connected HP"
+          "unit": "per connected HP",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "transformer_ownership_discount",
           "value": 3.0,
-          "unit": "percent of energy billed"
+          "unit": "percent of energy billed",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "primary_metering_discount",
           "value": 2.0,
-          "unit": "percent of energy billed"
+          "unit": "percent of energy billed",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "power_cost_adjustment",
           "value": null,
-          "unit": "per kWh"
+          "unit": "per kWh",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "city_dividend",
           "value": 5.0,
-          "unit": "percent of total bill"
+          "unit": "percent of total bill",
+          "applicability": {
+            "timing": "all_year"
+          }
         }
-      ]
+      ],
+      "commodity": "power"
     },
     {
       "schedule_name": "Three-Phase Power Service",
@@ -315,7 +392,10 @@
         {
           "type": "customer",
           "value": 400.0,
-          "unit": "per month"
+          "unit": "per month",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "demand",
@@ -324,15 +404,19 @@
           "applicability": {
             "periods": [
               "Summer"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_kw": 5000,
+              "limit": "bounded",
+              "upper_bound": 5000,
+              "basis": "kW",
               "value": 15.4
             },
             {
-              "up_to_kw": null,
+              "limit": "open_ended",
+              "basis": "kW",
               "value": 12.25
             }
           ]
@@ -344,15 +428,19 @@
           "applicability": {
             "periods": [
               "Winter"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_kw": 5000,
+              "limit": "bounded",
+              "upper_bound": 5000,
+              "basis": "kW",
               "value": 11.0
             },
             {
-              "up_to_kw": null,
+              "limit": "open_ended",
+              "basis": "kW",
               "value": 7.8
             }
           ]
@@ -364,15 +452,19 @@
           "applicability": {
             "periods": [
               "Summer"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_hours_of_demand": 450,
+              "limit": "bounded",
+              "upper_bound": 450,
+              "basis": "hours of demand",
               "value": 0.051
             },
             {
-              "up_to_hours_of_demand": null,
+              "limit": "open_ended",
+              "basis": "hours of demand",
               "value": 0.042
             }
           ]
@@ -384,15 +476,19 @@
           "applicability": {
             "periods": [
               "Winter"
-            ]
+            ],
+            "timing": "periods"
           },
           "tiers": [
             {
-              "up_to_hours_of_demand": 450,
+              "limit": "bounded",
+              "upper_bound": 450,
+              "basis": "hours of demand",
               "value": 0.048
             },
             {
-              "up_to_hours_of_demand": null,
+              "limit": "open_ended",
+              "basis": "hours of demand",
               "value": 0.038
             }
           ]
@@ -400,29 +496,45 @@
         {
           "type": "minimum_bill",
           "value": 800.0,
-          "unit": "per month"
+          "unit": "per month",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "primary_metering_discount",
           "value": 3.0,
-          "unit": "percent of energy billed"
+          "unit": "percent of energy billed",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "transformer_ownership_discount",
           "value": 5.0,
-          "unit": "percent of demand billed"
+          "unit": "percent of demand billed",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "power_cost_adjustment",
           "value": null,
-          "unit": "per kWh"
+          "unit": "per kWh",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "city_dividend",
           "value": 5.0,
-          "unit": "percent of total bill"
+          "unit": "percent of total bill",
+          "applicability": {
+            "timing": "all_year"
+          }
         }
-      ]
+      ],
+      "commodity": "power"
     },
     {
       "schedule_name": "Area Floodlighting",
@@ -432,14 +544,21 @@
         {
           "type": "lighting",
           "value": 0.76,
-          "unit": "per watt per year"
+          "unit": "per watt per year",
+          "applicability": {
+            "timing": "all_year"
+          }
         },
         {
           "type": "city_dividend",
           "value": 5.0,
-          "unit": "percent of total bill"
+          "unit": "percent of total bill",
+          "applicability": {
+            "timing": "all_year"
+          }
         }
-      ]
+      ],
+      "commodity": "power"
     }
   ]
 }

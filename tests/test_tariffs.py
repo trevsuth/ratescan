@@ -3,6 +3,8 @@ from unittest import TestCase
 
 from pypdf import PdfReader
 
+from api.commodities import commodity_pages
+from api.extraction import Schedule
 from api.tariffs import (
     document_map,
     extraction_ranges,
@@ -10,7 +12,6 @@ from api.tariffs import (
     preserve_phase_charges,
     validate_schedule,
 )
-from api.extraction import Schedule
 
 SAMPLE = (
     Path(__file__).resolve().parents[1] / "data/documents/LGE-Electric-Rates-010126.pdf"
@@ -18,6 +19,76 @@ SAMPLE = (
 
 
 class TariffTests(TestCase):
+    def test_commodity_filter_preserves_page_numbers_and_skips_other_sections(self):
+        pages = [
+            "## ELECTRIC RATE SCHEDULE\n010, RESIDENTIAL SERVICE\nPower prices",
+            "More power prices\n## WATER RATE SCHEDULE\nWater prices",
+            "Water continuation\n## SEWER RATE SCHEDULE\nSewer prices",
+        ]
+        scoped, trusted, excluded = commodity_pages(pages, "power")
+        self.assertEqual(trusted, {1, 2})
+        self.assertEqual(excluded, {3})
+        self.assertEqual(scoped[1].strip(), "More power prices")
+        self.assertEqual(
+            document_map(scoped, excluded_pages=excluded)[-1]["page_start"], 3
+        )
+        self.assertEqual(
+            document_map(scoped, excluded_pages=excluded)[-1]["kind"], "non_schedule"
+        )
+
+    def test_printed_season_months_require_links_and_include_the_year_wrap(self):
+        pages = ["Summer Rate (June–October)\nWinter Rate (November–May)"]
+        schedule = {
+            "schedule_name": "Residential",
+            "eligibility": {"summary": ""},
+            "periods": [{"name": "Winter", "windows": [{"months": [11, 12]}]}],
+            "charges": [
+                {
+                    "type": "energy",
+                    "tiers": [{"limit": "open_ended", "basis": "kWh", "value": 0.07}],
+                }
+            ],
+            "citations": [],
+        }
+        self.assertTrue(
+            any(
+                "no TOU or seasonal period" in issue
+                for issue in validate_schedule(schedule, pages, 0, 0)["issues"]
+            )
+        )
+        schedule["charges"][0]["applicability"] = {
+            "timing": "periods",
+            "periods": ["Winter"],
+        }
+        self.assertTrue(
+            any(
+                "months printed in the tariff" in issue
+                for issue in validate_schedule(schedule, pages, 0, 0)["issues"]
+            )
+        )
+        schedule["periods"][0]["windows"][0]["months"] = [11, 12, 1, 2, 3, 4, 5]
+        issues = validate_schedule(schedule, pages, 0, 0)["issues"]
+        self.assertNotIn("Winter: missing start or end time.", issues)
+        self.assertFalse(
+            any("months printed in the tariff" in issue for issue in issues)
+        )
+        schedule["charges"][0]["tiers"].append(
+            {"limit": "bounded", "upper_bound": 300, "basis": "kWh", "value": 0.099}
+        )
+        self.assertIn(
+            "charges[0].tiers: an open-ended tier must be last.",
+            validate_schedule(schedule, pages, 0, 0)["issues"],
+        )
+
+    def test_page_split_defers_to_cross_page_continuation(self):
+        pages = [
+            "010, RESIDENTIAL SERVICE\nRates\n030, COMMERCIAL SERVICE\nRates",
+            "030, COMMERCIAL SERVICE, continued\nMore rates",
+        ]
+        self.assertFalse(
+            any(section.get("split_by_schedule") for section in document_map(pages))
+        )
+
     @classmethod
     def setUpClass(cls):
         with SAMPLE.open("rb") as file:

@@ -9,15 +9,27 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from io import BytesIO
 from time import perf_counter
-from typing import Annotated, BinaryIO, List, Literal, Optional
+from typing import Annotated, Any, BinaryIO, List, Literal, Optional, TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    TypeAdapter,
+    model_validator,
+    with_config,
+)
+from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
 from pypdf import PdfReader, PdfWriter
+
+from api.commodities import COMMODITY_LABELS, Commodity
 
 log = logging.getLogger(__name__)
 pdf_log = logging.getLogger("uvicorn.error.ratescan.pdf")
 # The workbench already records this version on scans. The active prompt is unchanged.
-PROMPT_VERSION = "poc_v1+workbench_v3"
+PROMPT_VERSION = "poc_v1+workbench_v7"
 PdfParser = Literal["pypdf", "markitdown", "docling"]
 DEFAULT_PDF_PARSER: PdfParser = "docling"
 
@@ -52,6 +64,7 @@ class Eligibility(BaseModel):
 
 
 Clock = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+ALL_WEEKDAYS = frozenset(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"))
 
 
 class TimeWindow(BaseModel):
@@ -72,6 +85,14 @@ class TimeWindow(BaseModel):
     holiday_rule: str | None = None
     source: Citation | None = None
 
+    def is_month_only(self) -> bool:
+        return (
+            bool(self.months)
+            and (not self.days or set(self.days) == ALL_WEEKDAYS)
+            and self.start is None
+            and self.end is None
+        )
+
 
 class RatePeriod(BaseModel):
     name: str
@@ -81,20 +102,126 @@ class RatePeriod(BaseModel):
 class ChargeApplicability(BaseModel):
     phase: Literal[1, 3] | None = None
     periods: list[str] = Field(default_factory=list)
+    timing: Literal["all_year", "periods"] | None = None
+
+    @model_validator(mode="after")
+    def validate_timing(self):
+        if self.timing == "periods" and not self.periods:
+            raise ValueError("Period-based charges require at least one period name.")
+        if self.timing == "all_year" and self.periods:
+            raise ValueError("Year-round charges cannot also name periods.")
+        return self
+
+
+StructuredApplicability = Annotated[
+    ChargeApplicability,
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "timing": {"const": timing},
+                        "phase": {"enum": [1, 3, None]},
+                        "periods": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1},
+                            **bounds,
+                        },
+                    },
+                    "required": ["timing", "periods"],
+                    "additionalProperties": False,
+                }
+                for timing, bounds in (
+                    ("all_year", {"maxItems": 0}),
+                    ("periods", {"minItems": 1}),
+                )
+            ]
+        },
+        mode="validation",
+    ),
+]
+
+
+@with_config(ConfigDict(extra="forbid"))
+class BoundedTier(TypedDict):
+    limit: Literal["bounded"]
+    upper_bound: FiniteFloat
+    basis: Annotated[str, Field(min_length=1)]
+    value: FiniteFloat
+
+
+@with_config(ConfigDict(extra="forbid"))
+class OpenEndedTier(TypedDict):
+    limit: Literal["open_ended"]
+    basis: Annotated[str, Field(min_length=1)]
+    value: FiniteFloat
+
+
+typed_tier = TypeAdapter(BoundedTier | OpenEndedTier)
+
+
+def legacy_tier(value):
+    if isinstance(value, dict) and "limit" in value:
+        return typed_tier.validate_python(value)
+    if isinstance(value, dict) and "value" in value and "limit" not in value:
+        for key, basis in (
+            ("up_to_kwh", "kWh"),
+            ("up_to_kw", "kW"),
+            ("up_to_hours_of_demand", "hours of demand"),
+        ):
+            if key in value:
+                value = {
+                    "upper_bound": value[key],
+                    "basis": basis,
+                    "value": value["value"],
+                }
+                break
+        if set(value) == {"upper_bound", "basis", "value"}:
+            if value["upper_bound"] is None:
+                return {
+                    "limit": "open_ended",
+                    "basis": value["basis"],
+                    "value": value["value"],
+                }
+            return {"limit": "bounded", **value}
+    return value
+
+
+# Existing scans can contain arbitrary tier dictionaries. Only expose the typed
+# format in the schema sent to the model.
+StoredTier = Annotated[
+    BoundedTier | OpenEndedTier | SkipJsonSchema[Any],
+    Field(union_mode="left_to_right"),
+    BeforeValidator(legacy_tier),
+]
+BillingUnit = Annotated[
+    str,
+    Field(description="Billing basis such as per month, per day, per kWh, or per kW."),
+]
+
+
+def require_applicability(schema):
+    schema["required"].append("applicability")
 
 
 class Charge(BaseModel):
+    model_config = ConfigDict(json_schema_extra=require_applicability)
+
     type: str
     value: Optional[float] = None
-    unit: Optional[str] = None
+    unit: BillingUnit | None = None
     structure: Optional[str] = None
-    applicability: ChargeApplicability = Field(default_factory=ChargeApplicability)
-    tiers: Optional[list] = None
+    applicability: StructuredApplicability = Field(default_factory=ChargeApplicability)
+    tiers: list[StoredTier] | None = None
     notes: Optional[str] = None
 
 
 class Schedule(BaseModel):
     schedule_name: str
+    commodity: Commodity | None = Field(
+        default=None, exclude_if=lambda commodity: commodity is None
+    )
     schedule_code: Optional[str] = None
     effective_date: Optional[str] = None
     customer_class: Optional[str] = None
@@ -109,7 +236,7 @@ class ExtractionPayload(BaseModel):
     schedules: List[Schedule]
 
 
-def build_prompt(schedule_text: str) -> str:
+def build_prompt(schedule_text: str, *, commodity: Commodity | None = None) -> str:
     log.debug("Building extraction prompt (chars=%d)", len(schedule_text))
 
     # Keep the schema concrete and small-model-friendly.
@@ -134,9 +261,21 @@ def build_prompt(schedule_text: str) -> str:
                     {
                         "type": "customer|energy|demand|other",
                         "value": "number|null",
-                        "unit": "string|null",
+                        "unit": "billing basis such as per month, per day, per kWh, per kW|null",
                         "structure": "flat|tiered|tou|seasonal|null",
-                        "tiers": "array|null",
+                        "tiers": [
+                            {
+                                "limit": "bounded",
+                                "upper_bound": "cumulative quantity limit",
+                                "basis": "kWh, kW, hours of demand, or other quantity unit",
+                                "value": "numeric rate for this tier",
+                            },
+                            {
+                                "limit": "open_ended",
+                                "basis": "same quantity unit",
+                                "value": "numeric rate for all additional usage",
+                            },
+                        ],
                         "notes": "string|null",
                     }
                 ],
@@ -156,6 +295,14 @@ def build_prompt(schedule_text: str) -> str:
         "An index entry or a reference to another schedule is not a schedule. "
         "Return an empty schedules array if the excerpt contains no schedule."
     )
+    if commodity:
+        scope += (
+            f" Extract only {COMMODITY_LABELS[commodity]} schedules. "
+            f"For each confirmed schedule set commodity to {commodity!r}. "
+            "Use the excerpt to confirm the commodity. Skip schedules whose commodity "
+            "cannot be established from the excerpt."
+        )
+        schema_hint["schedules"][0]["commodity"] = commodity
 
     schedule_hint = schema_hint["schedules"][0]
     schedule_hint["service_phase"] = "1|3|null"
@@ -184,6 +331,7 @@ def build_prompt(schedule_text: str) -> str:
     ]
     schedule_hint["charges"][0]["applicability"] = {
         "phase": "1|3|null",
+        "timing": "all_year|periods",
         "periods": ["exact period names"],
     }
 
@@ -207,6 +355,9 @@ CITATION RULES:
 
 CHARGE RULES:
 - Include customer charge, energy charge, and demand charge if present.
+- For unit, use the billing basis printed in the tariff, such as "per month" or "per kWh".
+- For tiers such as "First 300 kWh", use limit "bounded" and upper_bound 300. For "All additional kWh", use limit "open_ended" and omit upper_bound. Never invent a ceiling for remaining usage. Set the charge value to null and put numeric rates in the tier values.
+- For a seasonal charge, set applicability.timing to "periods" and list its period name in applicability.periods. Emit a separate charge for each season, even if both have a tier with the same rate. A period defined by June–October billing has a window with months [6, 7, 8, 9, 10]. Include the months from the source when it gives them.
 - Set structure for each charge. Use "tiers" for quantity tiers only.
 - If you cannot reliably structure tiers, set tiers=null and include a short description in notes.
 - Use periods and applicability for TOU and seasonal rules, leaving tiers for quantity tiers. Include each separate peak window, preserve overlapping Base and Peak rules, and record the exact time basis and holiday treatment. Use 00:00 to 24:00 for all hours. Emit separate charges for single-phase and three-phase amounts with applicability.phase 1 and 3.

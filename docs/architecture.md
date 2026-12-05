@@ -23,6 +23,9 @@ a new run with the PDF.
 
 ## Scan workflow
 
+The [PDF parsing guide](pdf-parsing.md) details parser behavior, schedule
+boundaries, and evidence checks.
+
 1. The API hashes the uploaded PDF, records the document metadata, and saves the
    source PDF in GridFS.
 2. The scanner reads the PDF text and maps schedule boundaries using index
