@@ -13,6 +13,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile
 
+from api.extraction import (
+    DEFAULT_PDF_PARSER,
+    PdfParser,
+    now_iso,
+    pdf_log,
+    read_pdf_pages,
+)
 from api.golden import GoldenRecord, match_reference
 from api.pairwise import (
     JudgeResult,
@@ -31,7 +38,6 @@ from api.workbench import (
     save_pdf,
     upload_filename,
 )
-from api.extraction import now_iso, read_pdf_pages
 
 router = APIRouter(prefix="/v1")
 log = logging.getLogger(__name__)
@@ -188,7 +194,9 @@ async def benchmark_input(request):
         return pdf, golden, golden_file.filename or "Golden record"
 
 
-async def run_benchmark(workbench, benchmark_id, models, pdf):
+async def run_benchmark(
+    workbench, benchmark_id, models, pdf, parser: PdfParser = DEFAULT_PDF_PARSER
+):
     db = workbench.db
     status = "completed"
     try:
@@ -197,11 +205,18 @@ async def run_benchmark(workbench, benchmark_id, models, pdf):
         )
         for model in models:
             scan_id = uuid4().hex
+            pdf_log.info(
+                "Comparison scan queued benchmark=%s job=%s model=%s",
+                benchmark_id,
+                scan_id,
+                model,
+            )
             await db.scans.insert_one(
                 {
                     "_id": scan_id,
                     "benchmark_id": benchmark_id,
                     "model": model,
+                    "parser": parser,
                     "filename": "Comparison input",
                     "status": "queued",
                     "total": 0,
@@ -209,7 +224,7 @@ async def run_benchmark(workbench, benchmark_id, models, pdf):
                     "results": [],
                 }
             )
-            await workbench.scan(scan_id, pdf, model=model)
+            await workbench.scan(scan_id, pdf, model=model, parser=parser)
     except asyncio.CancelledError:
         status = "stopped" if workbench.stop_requested else "failed"
         raise
@@ -225,7 +240,9 @@ async def run_benchmark(workbench, benchmark_id, models, pdf):
 
 @router.post("/benchmarks", status_code=202)
 async def start_benchmark(
-    request: Request, model: Annotated[list[str], Query(min_length=2, max_length=4)]
+    request: Request,
+    model: Annotated[list[str], Query(min_length=2, max_length=4)],
+    parser: PdfParser = DEFAULT_PDF_PARSER,
 ):
     if len(set(model)) != len(model):
         raise HTTPException(422, "Choose distinct models.")
@@ -247,6 +264,7 @@ async def start_benchmark(
                 "filename": upload_filename(request),
                 "document_sha256": hashlib.sha256(pdf).hexdigest(),
                 "models": model,
+                "parser": parser,
                 "status": "queued",
                 "created_at": now_iso(),
                 **(
@@ -261,7 +279,7 @@ async def start_benchmark(
         )
         workbench.launch(
             benchmark_id,
-            run_benchmark(workbench, benchmark_id, model, pdf),
+            run_benchmark(workbench, benchmark_id, model, pdf, parser),
             kind="benchmark",
         )
     return {"benchmark_id": benchmark_id}
@@ -406,7 +424,11 @@ async def judge_difference(benchmark_id: str, body: JudgeRequest, request: Reque
             raise HTTPException(422, "This difference has no source pages to judge.")
         pdf = await load_pdf(workbench.db, record["source_id"])
         pages = await asyncio.to_thread(
-            read_pdf_pages, BytesIO(pdf), max_pages=MAX_PAGES
+            read_pdf_pages,
+            BytesIO(pdf),
+            max_pages=MAX_PAGES,
+            parser=record.get("parser", "pypdf"),
+            job_id=benchmark_id,
         )
         evidence = {
             page: pages[page - 1][:3000]

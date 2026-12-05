@@ -5,14 +5,27 @@ description = "Extract structured utility rate schedules from PDF tariffs"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "docling",
     "fastapi",
     "uvicorn",
     "httpx>=0.28.1",
+    "markitdown[pdf]",
     "pydantic>=2.12.5",
     "pymongo>=4.16.0",
     "pypdf>=6.6.2",
     "python-multipart>=0.0.34",
+    "torch; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torchvision; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [dependency-groups]
 dev = [

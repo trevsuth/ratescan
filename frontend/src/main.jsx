@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 import { api, usePoll } from './api.js';
 import { Benchmark } from './benchmark.jsx';
+import { PdfParserSelect, parserLabel } from './pdf-parser.jsx';
 
 const active = new Set(['queued', 'reading', 'mapping', 'extracting']);
 const statuses = {
@@ -277,6 +278,7 @@ function ScanResult({ scan, reload, onRetry, onDelete, canRetry, validate }) {
   return (
     <div className="scan-result">
       <div className="section-title"><h3>{scan.filename}</h3><Status value={scan.status}>{statuses[scan.status]}</Status></div>
+      <p className="meta">PDF parser · {parserLabel(scan.parser)}</p>
       <p className="meta">{scan.model} · {new Date(scan.created_at).toLocaleString()}{scan.parent_scan_id && ' · Range retry'}</p>
       {!running && !confirmDelete && <button type="button" className="text-button danger-text"
         onClick={() => setConfirmDelete(true)}>Delete scan</button>}
@@ -367,6 +369,7 @@ export function App() {
   const [selected, setSelected] = useState(null);
   const [scan, setScan] = useState(null);
   const [file, setFile] = useState(null);
+  const [parser, setParser] = useState('docling');
   const [validate, setValidate] = useState(true);
   const [modelError, setModelError] = useState('');
   const [scanError, setScanError] = useState('');
@@ -408,7 +411,8 @@ export function App() {
     setStarting(true);
     setScanError('');
     try {
-      const { scan_id } = await api(`/scans?filename=${encodeURIComponent(file.name)}&validate=${validate}&model=${encodeURIComponent(selectedModel)}`, {
+      const query = new URLSearchParams({ filename: file.name, validate, model: selectedModel, parser });
+      const { scan_id } = await api(`/scans?${query}`, {
         method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: file,
       });
       setResultError('');
@@ -464,6 +468,7 @@ export function App() {
             <div className="section-title"><span className="section-icon"><Icon name="upload" /></span><h2>Upload rate book</h2></div>
             <form onSubmit={submit}>
               <label className="file-picker"><Icon name="file" size={18} /><span>{file?.name || 'Choose a PDF'}</span><input aria-label="Choose a rate book PDF" type="file" accept=".pdf,application/pdf" onChange={chooseFile} /></label>
+              <PdfParserSelect value={parser} onChange={setParser} />
               <label className="validation-option"><input type="checkbox" checked={validate} onChange={event => setValidate(event.target.checked)} /> Validate extraction</label>
               <div className="form-actions"><p className="meta">Text-based PDF, up to 30 MB and 500 pages.</p><button type="submit" disabled={!file || !selectedModel || downloading || scanRunning || model?.comparing || starting}>{starting ? 'Uploading…' : scanRunning ? 'Scan running' : model?.comparing ? 'Comparison running' : 'Run scan'}</button></div>
             </form>

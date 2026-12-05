@@ -66,6 +66,15 @@ In **Model Administration**, choose two to four installed models under
 **Model comparison**, upload a PDF, and start the comparison. RateScan runs
 the models sequentially with the same input, prompt settings, and validation.
 
+Scans and model comparisons offer the same **PDF parser** options.
+**Docling** is the default and reconstructs the layout and tables of text-based
+PDFs. It downloads its layout and table models on first use. **MarkItDown**
+converts each page to Markdown, and **pypdf** extracts plain text.
+RateScan preserves the original PDF page numbers for citations with all three.
+Use `docker compose logs -f api` to see parser timing, readable page counts,
+empty pages, and parse failures by job ID. Uvicorn's `--log-level debug`
+adds per-page character counts.
+
 Comparison history reports elapsed time, excerpts attempted and planned,
 extraction errors, validation findings, unresolved ranges, schedule and charge
 counts, and amount citation counts. Timing includes model loading when needed

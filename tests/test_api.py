@@ -338,8 +338,9 @@ class ApiTests(IsolatedAsyncioTestCase):
         self.db.scans.insert_one = AsyncMock()
         completed = []
 
-        async def scan(_, pdf, *, model):
+        async def scan(_, pdf, *, model, parser):
             self.assertEqual(pdf, b"%PDF-same")
+            self.assertEqual(parser, "markitdown")
             self.assertEqual(workbench.job_kind, "benchmark")
             completed.append(model)
 
@@ -348,7 +349,7 @@ class ApiTests(IsolatedAsyncioTestCase):
             patch.object(workbench, "scan", side_effect=scan),
         ):
             response = await self.client.post(
-                "/v1/benchmarks?model=b&model=a&filename=fixture.pdf",
+                "/v1/benchmarks?model=b&model=a&filename=fixture.pdf&parser=markitdown",
                 headers={"Content-Type": "application/pdf"},
                 content=b"%PDF-same",
             )
@@ -357,6 +358,7 @@ class ApiTests(IsolatedAsyncioTestCase):
         self.assertEqual(completed, ["b", "a"])
         record = self.db.benchmarks.insert_one.await_args.args[0]
         self.assertEqual(record["filename"], "fixture.pdf")
+        self.assertEqual(record["parser"], "markitdown")
         self.assertEqual(len(record["document_sha256"]), 64)
         self.assertEqual(
             self.db.benchmarks.update_one.await_args.args[1]["$set"]["status"],
@@ -551,7 +553,9 @@ class ApiTests(IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 202)
             await workbench.scan_task
         scan_id = response.json()["scan_id"]
-        scan.assert_awaited_once_with(scan_id, pdf, False, model="example:7b")
+        scan.assert_awaited_once_with(
+            scan_id, pdf, False, model="example:7b", parser="docling"
+        )
         save_pdf.assert_awaited_once_with(self.db, scan_id, pdf)
         self.assertEqual(
             self.db.scans.insert_one.await_args.args[0]["filename"], "sample.pdf"
@@ -634,7 +638,7 @@ class ApiTests(IsolatedAsyncioTestCase):
         retry_id = response.json()["scan_id"]
         load.assert_awaited_once_with(self.db, "source")
         scan.assert_awaited_once_with(
-            retry_id, b"%PDF-", False, section, model="example:7b"
+            retry_id, b"%PDF-", False, section, model="example:7b", parser="pypdf"
         )
         self.assertEqual(
             self.db.scans.insert_one.await_args.args[0]["parent_scan_id"], "original"

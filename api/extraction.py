@@ -6,14 +6,20 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
+from io import BytesIO
+from time import perf_counter
 from typing import Annotated, BinaryIO, List, Literal, Optional
 
 from pydantic import BaseModel, Field
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 
 log = logging.getLogger(__name__)
+pdf_log = logging.getLogger("uvicorn.error.ratescan.pdf")
 # The workbench already records this version on scans. The active prompt is unchanged.
 PROMPT_VERSION = "poc_v1+workbench_v3"
+PdfParser = Literal["pypdf", "markitdown", "docling"]
+DEFAULT_PDF_PARSER: PdfParser = "docling"
 
 
 def now_iso() -> str:
@@ -217,22 +223,136 @@ def read_pdf_pages(
     *,
     max_pages: int | None = None,
     page_range: tuple[int, int] | None = None,
-) -> List[str]:
-    log.debug("Reading PDF %s", source)
-    reader = PdfReader(source)
-    if max_pages is not None and len(reader.pages) > max_pages:
-        raise ValueError(f"PDFs must have {max_pages} pages or fewer.")
-    first, last = page_range or (1, len(reader.pages))
-    if page_range and not 1 <= first <= last <= len(reader.pages):
-        raise ValueError("Requested PDF page range is outside the document.")
-    pages: List[str] = [""] * len(reader.pages)
+    parser: PdfParser = "pypdf",
+    job_id: str | None = None,
+) -> list[str]:
+    started = perf_counter()
+    requested = f"{page_range[0]}–{page_range[1]}" if page_range else "all"
+    pdf_log.info(
+        "PDF parse started job=%s parser=%s pages=%s", job_id, parser, requested
+    )
+    stage = "opening PDF"
+    try:
+        reader = PdfReader(source)
+        page_count = len(reader.pages)
+        if max_pages is not None and page_count > max_pages:
+            raise ValueError(f"PDFs must have {max_pages} pages or fewer.")
+        first, last = page_range or (1, page_count)
+        if page_range and not 1 <= first <= last <= page_count:
+            raise ValueError("Requested PDF page range is outside the document.")
+        stage = "extracting text"
+        pages = (
+            _parse_pdf_pages(reader, first, last, parser, job_id) if page_count else []
+        )
+    except Exception as exc:
+        pdf_log.error(
+            "PDF parse failed job=%s parser=%s pages=%s stage=%s error_type=%s elapsed_s=%.3f",
+            job_id,
+            parser,
+            requested,
+            stage,
+            type(exc).__name__,
+            perf_counter() - started,
+        )
+        raise
+
+    lengths = [len(page.strip()) for page in pages[first - 1 : last]]
+    empty_pages = [number for number, size in enumerate(lengths, first) if not size]
+    pdf_log.info(
+        "PDF parse finished job=%s parser=%s pages=%s document_pages=%d "
+        "readable_pages=%d characters=%d elapsed_s=%.3f",
+        job_id,
+        parser,
+        requested,
+        page_count,
+        len(lengths) - len(empty_pages),
+        sum(lengths),
+        perf_counter() - started,
+    )
+    if empty_pages:
+        pdf_log.warning(
+            "PDF pages without text job=%s parser=%s pages=%s",
+            job_id,
+            parser,
+            empty_pages,
+        )
+    pdf_log.debug(
+        "PDF page character counts job=%s parser=%s counts=%s",
+        job_id,
+        parser,
+        dict(enumerate(lengths, first)),
+    )
+    return pages
+
+
+def _parse_pdf_pages(
+    reader: PdfReader, first: int, last: int, parser: PdfParser, job_id: str | None
+) -> list[str]:
+    pages = [""] * len(reader.pages)
+    if parser == "docling":
+        from docling.datamodel.base_models import ConversionStatus, DocumentStream
+
+        reader.stream.seek(0)
+        result = docling_converter().convert(
+            DocumentStream(name="tariff.pdf", stream=BytesIO(reader.stream.read())),
+            page_range=(first, last),
+        )
+        if result.status == ConversionStatus.PARTIAL_SUCCESS or result.errors:
+            pdf_log.warning(
+                "Docling conversion issues job=%s status=%s issues=%d",
+                job_id,
+                result.status.value,
+                len(result.errors),
+            )
+        for page_number in range(first, last + 1):
+            pages[page_number - 1] = result.document.export_to_markdown(
+                page_no=page_number
+            )
+        return pages
+
+    if parser == "markitdown":
+        from markitdown import MarkItDown, StreamInfo
+
+        converter = MarkItDown(enable_plugins=False)
+        for index in range(first - 1, last):
+            writer = PdfWriter()
+            writer.add_page(reader.pages[index])
+            with BytesIO() as page_pdf:
+                writer.write(page_pdf)
+                page_pdf.seek(0)
+                pages[index] = converter.convert_stream(
+                    page_pdf, stream_info=StreamInfo(extension=".pdf")
+                ).markdown
+        return pages
+
     for i in range(first - 1, last):
         p = reader.pages[i]
         try:
             text = p.extract_text() or ""
-        except Exception as e:
-            log.warning("Failed extracting page %d: %s", i + 1, e)
+        except Exception as exc:
+            log.warning(
+                "PDF page parse failed job=%s parser=%s page=%d error_type=%s",
+                job_id,
+                parser,
+                i + 1,
+                type(exc).__name__,
+            )
             text = ""
         pages[i] = text
-    log.debug("Extracted %d pages from PDF", len(pages))
     return pages
+
+
+@lru_cache(maxsize=1)
+def docling_converter():
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    return DocumentConverter(
+        allowed_formats=[InputFormat.PDF],
+        format_options={
+            InputFormat.PDF: PdfFormatOption(
+                pipeline_options=PdfPipelineOptions(do_ocr=False)
+            )
+        },
+    )

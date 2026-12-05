@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { api, usePoll } from './api.js';
 import { Pairwise } from './pairwise.jsx';
+import { PdfParserSelect, parserLabel } from './pdf-parser.jsx';
 
 const active = new Set(['queued', 'running']);
 const suggestedModels = [
@@ -79,6 +80,7 @@ export function Benchmark({ scanRunning }) {
   const [comparison, setComparison] = useState(null);
   const [chosenModels, setModels] = useState([]);
   const [file, setFile] = useState(null);
+  const [parser, setParser] = useState('docling');
   const [golden, setGolden] = useState(null);
   const goldenPicker = useRef(null);
   const modelInput = useRef(null);
@@ -144,7 +146,7 @@ export function Benchmark({ scanRunning }) {
     setBusy(true);
     setError('');
     try {
-      const query = new URLSearchParams({ filename: file.name });
+      const query = new URLSearchParams({ filename: file.name, parser });
       models.forEach(model => query.append('model', model));
       const payload = golden ? new FormData() : file;
       if (golden) {
@@ -233,6 +235,7 @@ export function Benchmark({ scanRunning }) {
           <label className="file-picker"><span>{file?.name || 'Choose a PDF'}</span>
             <input type="file" aria-label="Comparison PDF" accept=".pdf,application/pdf" onChange={event => setFile(event.target.files[0] || null)} />
           </label>
+          <PdfParserSelect value={parser} onChange={setParser} />
           <p className="meta">Validation is on for every model. Text-based PDF, up to 30 MB and 500 pages.</p>
           <p className="validation-option">Golden record (optional)</p>
           <label className="file-picker"><span>{golden?.name || 'Choose a golden-record JSON file'}</span>
@@ -257,7 +260,7 @@ export function Benchmark({ scanRunning }) {
       <label>Run <select value={selected || ''} onChange={event => setSelected(event.target.value)}>
         {!history.some(item => item.benchmark_id === selected) && <option value={selected || ''}>{selected ? 'Loading comparison…' : 'No comparisons yet'}</option>}
         {history.map(item => <option key={item.benchmark_id} value={item.benchmark_id}>
-          {item.filename} · {new Date(item.created_at).toLocaleString()} · {item.status}
+          {item.filename} · {parserLabel(item.parser)} · {new Date(item.created_at).toLocaleString()} · {item.status}
         </option>)}
       </select></label>
       {result && <>
