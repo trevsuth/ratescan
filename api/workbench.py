@@ -40,6 +40,7 @@ from api.tariffs import (
     document_map,
     extraction_ranges,
     numbered_schedule_excerpts,
+    seasonal_column_context,
     validate_schedule,
 )
 
@@ -373,6 +374,8 @@ class Workbench:
             )
         )
         prompt = build_prompt(excerpt, commodity=commodity, charge_pass=charge_pass)
+        if charge_pass == "base" and code:
+            prompt = seasonal_column_context(pages, start, end) + prompt
         schema = ExtractionPayload.model_json_schema()
         if charge_pass:
             schema["$defs"]["Charge"]["properties"]["type"]["enum"] = list(

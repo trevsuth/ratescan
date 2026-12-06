@@ -5,6 +5,7 @@ import re
 from calendar import month_name
 
 from api.extraction import (
+    ADD_ON_CHARGE_TYPES,
     Charge,
     ChargeApplicability,
     Citation,
@@ -58,24 +59,319 @@ MONTH_NUMBERS = {
     name.casefold(): index for index, name in enumerate(month_name) if name
 }
 SEASON_MONTH_HEADING = re.compile(
-    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(spring|summer|fall|autumn|winter)"
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:(energy|demand)[ \t]+charge[ \t]+)?"
+    r"(spring|summer|fall|autumn|winter)"
     r"(?:[ \t]+rate)?[ \t]*\(([a-z]+)[ \t]*[-–—][ \t]*([a-z]+)\)[ \t]*$"
 )
+SEASON_TIER_ROW = re.compile(
+    r"\b(?:(first|next)\s+([\d,]+)\s+(kwh|kw)|all\s+addi(?:ti|Ɵ)onal\s+(kwh|demand))"
+    r"[\s|]+(\$?\s*[\d,]+(?:\.\d+)?)(?:\s+per\s+(kwh|kw))?",
+    re.IGNORECASE,
+)
+NON_TIER_HEADING = re.compile(
+    r"(?im)^[ \t]*#{1,6}[ \t]+(?![ \t]*(?:first\b|next\b|all[ \t]+addi))"
+)
+PERCENT_AMOUNT = re.compile(r"(-?\d[\d,]*(?:\.\d+)?)\s*(?:%|percent\b)", re.IGNORECASE)
+ENERGY_SEASON_COLUMNS = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?Energy[ \t]+Charge[ \t]+"
+    r"(summer|winter|spring|fall|autumn)[ \t]+(summer|winter|spring|fall|autumn)[ \t]*$"
+    r"\s+First\s+(\d[\d,]*)\s+hours\s+of\s+demand\s+"
+    r"\$\s*(\d+\.\d+)\s+\$\s*(\d+\.\d+)\s+"
+    r"All\s+additional\s+energy\s+\$\s*(\d+\.\d+)\s+\$\s*(\d+\.\d+)"
+    r"(?![\d.])(?!(?:[ \t]*\$))"
+)
+
+
+def month_range(first, last):
+    first = MONTH_NUMBERS.get(first.casefold())
+    last = MONTH_NUMBERS.get(last.casefold())
+    if first and last:
+        return [(first - 1 + step) % 12 + 1 for step in range((last - first) % 12 + 1)]
+    return []
 
 
 def printed_season_months(pages, start, end):
     seasons = {}
     for page in pages[start : end + 1]:
-        for season, first, last in SEASON_MONTH_HEADING.findall(page):
-            first = MONTH_NUMBERS.get(first.casefold())
-            last = MONTH_NUMBERS.get(last.casefold())
-            if first and last:
-                count = (last - first) % 12 + 1
-                months = frozenset((first - 1 + step) % 12 + 1 for step in range(count))
-                seasons.setdefault(season.casefold(), set()).add(months)
+        for _, season, first, last in SEASON_MONTH_HEADING.findall(page):
+            if months := month_range(first, last):
+                seasons.setdefault(season.casefold(), set()).add(frozenset(months))
     return {
         season: ranges.pop() for season, ranges in seasons.items() if len(ranges) == 1
     }
+
+
+def printed_season_columns(pages, start, end):
+    """Read a two-column demand-hours energy table with explicit season labels."""
+    month_headings = {}
+    for index in range(start, end + 1):
+        for heading in SEASON_MONTH_HEADING.finditer(pages[index]):
+            _, season, first, last = heading.groups()
+            if months := month_range(first, last):
+                month_headings.setdefault(season.casefold(), []).append(
+                    (months, index + 1, heading[0].strip())
+                )
+    for index in range(start, end + 1):
+        for match in ENERGY_SEASON_COLUMNS.finditer(pages[index]):
+            left, right, boundary, first_left, first_right, more_left, more_right = (
+                match.groups()
+            )
+            seasons = (left.casefold(), right.casefold())
+            if seasons[0] == seasons[1] or any(
+                len({tuple(entry[0]) for entry in month_headings.get(season, [])}) != 1
+                for season in seasons
+            ):
+                continue
+            for season, first, more in zip(
+                seasons, (first_left, first_right), (more_left, more_right)
+            ):
+                months, page, quote = month_headings[season][0]
+                yield (
+                    season.title(),
+                    months,
+                    index + 1,
+                    page,
+                    quote,
+                    int(boundary.replace(",", "")),
+                    float(first),
+                    float(more),
+                    match[0].strip(),
+                )
+
+
+def seasonal_column_context(pages, start, end):
+    rows = [
+        f"PDF page {table_page}, {season}, billing months {months}: "
+        f"energy per kWh is {first} for the first {boundary} hours of demand; "
+        f"all additional energy is {more} per kWh. Tier basis: hours of demand."
+        for season, months, table_page, _, _, boundary, first, more, _ in printed_season_columns(
+            pages, start, end
+        )
+    ]
+    if len(rows) != 2:
+        return ""
+    return (
+        "RateScan has already captured the two energy charges listed below from the PDF. "
+        "Omit these two energy charges from your response. Extract all other base rates, "
+        "including customer charges and separate summer and winter demand charges when present.\n"
+        + "\n".join(rows)
+        + "\n\n"
+    )
+
+
+def printed_season_tiers(pages, start, end):
+    """Yield complete kWh or kW tier tables beneath explicit month headings."""
+    for page_index in range(start, end + 1):
+        page = pages[page_index]
+        for heading in SEASON_MONTH_HEADING.finditer(page):
+            kind, season, first, last = heading.groups()
+            months = month_range(first, last)
+            if not months:
+                continue
+            tail = page[heading.end() :]
+            end_heading = NON_TIER_HEADING.search(tail)
+            if end_heading:
+                tail = tail[: end_heading.start()]
+            # A second season can be a plain-text heading.
+            if next_season := SEASON_MONTH_HEADING.search(tail):
+                tail = tail[: next_season.start()]
+            rows = list(SEASON_TIER_ROW.finditer(tail))
+            if not rows or (rows[0][1] or "").casefold() != "first":
+                continue
+            basis = rows[0][3].casefold()
+            charge_kind = "energy" if basis == "kwh" else "demand"
+            if kind and kind.casefold() != charge_kind:
+                continue
+            upper = 0
+            tiers = []
+            for index, row in enumerate(rows):
+                (
+                    ordinal,
+                    quantity,
+                    quantity_unit,
+                    additional_unit,
+                    printed_rate,
+                    rate_unit,
+                ) = row.groups()
+                if index and ordinal and ordinal.casefold() == "first":
+                    break
+                row_basis = quantity_unit or (
+                    "kw" if additional_unit.casefold() == "demand" else additional_unit
+                )
+                if (
+                    row_basis.casefold() != basis
+                    or (rate_unit and rate_unit.casefold() != basis)
+                    or (not rate_unit and not printed_rate.startswith("$"))
+                ):
+                    break
+                value = float(printed_rate.replace("$", "").replace(",", "").strip())
+                if not quantity:
+                    tiers.append((basis, None, value))
+                    yield (
+                        charge_kind,
+                        tuple(tiers),
+                        season.title(),
+                        months,
+                        page_index + 1,
+                        heading[0].strip(),
+                    )
+                    break
+                upper += int(quantity.replace(",", ""))
+                tiers.append((basis, upper, value))
+    for (
+        season,
+        months,
+        _,
+        page,
+        quote,
+        boundary,
+        first,
+        more,
+        _,
+    ) in printed_season_columns(pages, start, end):
+        tiers = (("hours of demand", boundary, first), ("hours of demand", None, more))
+        yield "energy", tiers, season, months, page, quote
+
+
+def preserve_season_columns(schedule, pages, start, end):
+    columns = list(printed_season_columns(pages, start, end))
+    if len(columns) != 2:
+        return
+    table_rates = {
+        rate for _, _, _, _, _, _, first, more, _ in columns for rate in (first, more)
+    }
+    retained = []
+    indices = {}
+    for index, charge in enumerate(schedule.charges):
+        if (
+            charge.type.casefold() == "energy"
+            and charge.tiers
+            and any(
+                isinstance(tier, dict) and tier.get("basis") == "hours of demand"
+                for tier in charge.tiers
+            )
+            and all(
+                isinstance(tier, dict)
+                and isinstance(tier.get("value"), (int, float))
+                and tier["value"] in table_rates
+                for tier in charge.tiers
+            )
+        ):
+            continue
+        indices[index] = len(retained)
+        retained.append(charge)
+    citations = []
+    for cite in schedule.citations:
+        match = CHARGE_FIELD.fullmatch(cite.field)
+        if match:
+            index = int(match[1])
+            if index not in indices:
+                continue
+            cite = cite.model_copy(
+                update={"field": f"charges[{indices[index]}]{match[2]}"}
+            )
+        citations.append(cite)
+    for _, _, table_page, _, _, boundary, first, more, table in columns:
+        index = len(retained)
+        retained.append(
+            Charge(
+                type="energy",
+                unit="per kWh",
+                structure="tiered",
+                tiers=[
+                    {
+                        "basis": "hours of demand",
+                        "limit": "bounded",
+                        "upper_bound": boundary,
+                        "value": first,
+                    },
+                    {"basis": "hours of demand", "limit": "open_ended", "value": more},
+                ],
+            )
+        )
+        citations.append(
+            Citation(field=f"charges[{index}].tiers", page=table_page, snippet=table)
+        )
+    schedule.charges = retained
+    schedule.citations = citations
+    for index, (season, months, _, page, quote, *_) in enumerate(
+        columns, len(retained) - len(columns)
+    ):
+        attach_season_period(schedule, index, season, months, page, quote)
+
+
+def bind_season_tiers(schedule, pages, start, end):
+    tables = {}
+    for kind, tiers, season, months, page, quote in printed_season_tiers(
+        pages, start, end
+    ):
+        tables.setdefault((kind, tiers), []).append((season, months, page, quote))
+    for index, charge in enumerate(schedule.charges):
+        if not charge.tiers or not all(
+            isinstance(tier, dict)
+            and isinstance(tier.get("basis"), str)
+            and isinstance(tier.get("value"), (int, float))
+            and isinstance(tier.get("upper_bound"), (int, float, type(None)))
+            and tier.get("limit") in ("bounded", "open_ended")
+            for tier in charge.tiers
+        ):
+            continue
+        signature = tuple(
+            (tier["basis"].casefold(), tier.get("upper_bound"), tier["value"])
+            for tier in charge.tiers
+        )
+        matches = tables.get((charge.type.casefold(), signature), [])
+        if len(matches) != 1:
+            continue
+        season, months, page, quote = matches[0]
+        # Keep explicit clock, weekday, holiday, and date restrictions intact.
+        linked = {normalized(name) for name in charge.applicability.periods}
+        if any(
+            not window.covers_whole_months()
+            for period in schedule.periods
+            if normalized(period.name) in linked
+            for window in period.windows
+        ):
+            continue
+        attach_season_period(schedule, index, season, months, page, quote)
+
+
+def attach_season_period(schedule, index, season, months, page, quote):
+    period = next(
+        (
+            period
+            for period in schedule.periods
+            if len(period.windows) == 1
+            and period.windows[0].covers_whole_months()
+            and set(period.windows[0].months) == set(months)
+        ),
+        None,
+    )
+    evidence = Citation(field="periods", page=page, snippet=quote)
+    if period is None:
+        names = {normalized(period.name) for period in schedule.periods}
+        name = (
+            season
+            if normalized(season) not in names
+            else f"{season} (billing months {', '.join(map(str, months))})"
+        )
+        if normalized(name) in names:
+            return
+        period = RatePeriod(
+            name=name,
+            windows=[TimeWindow(season=season, months=months, source=evidence)],
+        )
+        schedule.periods.append(period)
+    else:
+        period.windows[0].source = evidence
+    charge = schedule.charges[index]
+    charge.applicability.timing = "periods"
+    charge.applicability.periods = [period.name]
+    cite = evidence.model_copy(
+        update={"field": f"charges[{index}].applicability.periods"}
+    )
+    if cite not in schedule.citations:
+        schedule.citations.append(cite)
 
 
 def numbered_schedule_excerpts(page):
@@ -327,6 +623,53 @@ def preserve_phase_charges(schedule, pages, start, end):
         schedule.service_phase = None
 
 
+def add_on_evidence_issues(charge, index, citations, pages, start, end, base_tiers):
+    prefix = f"charges[{index}]"
+    unit = normalized(charge.unit or "")
+    evidence = [
+        (cite.field, normalized(cite.snippet))
+        for cite in citations
+        if cite.field.startswith(prefix + ".")
+        and start + 1 <= cite.page <= end + 1
+        and normalized(cite.snippet)
+        and normalized(cite.snippet) in normalized(pages[cite.page - 1])
+    ]
+    issues = []
+    if charge.value is not None and ("%" in unit or re.search(r"\bpercent", unit)):
+        if not any(
+            charge.value == float(raw.replace(",", ""))
+            for field, quote in evidence
+            if field == f"{prefix}.value"
+            for raw in PERCENT_AMOUNT.findall(quote)
+        ):
+            issues.append(
+                f"{prefix}.value: no source quote supports the stated percentage."
+            )
+
+    printed_basis = {
+        "city_dividend": "total bill",
+        "primary_metering_discount": "energy billed",
+    }.get(charge.type.casefold())
+    if printed_basis and (
+        printed_basis not in unit
+        or not any(printed_basis in quote for _, quote in evidence)
+    ):
+        issues.append(f"{prefix}.unit: cite the add-on's billing basis.")
+
+    if charge.tiers and json.dumps(charge.tiers, sort_keys=True) in base_tiers:
+        name = charge.type.casefold().replace("_", " ")
+        if not any(
+            field.startswith(f"{prefix}.tiers")
+            and name in quote
+            and re.search(r"\b(first|next|additional|tier)\b", quote)
+            for field, quote in evidence
+        ):
+            issues.append(
+                f"{prefix}.tiers: repeats base-rate tiers without source support for add-on tiers."
+            )
+    return issues
+
+
 def validate_schedule(data, pages, start, end, *, reconcile_rows=True):
     schedule = Schedule.model_validate(data)
     issues = source_row_issues(schedule, pages, start, end) if reconcile_rows else []
@@ -346,6 +689,11 @@ def validate_schedule(data, pages, start, end, *, reconcile_rows=True):
     periods = {period.name.casefold(): period for period in schedule.periods}
     seasonal_months = printed_season_months(pages, start, end)
     seen = {}
+    base_tiers = {
+        json.dumps(charge.tiers, sort_keys=True)
+        for charge in schedule.charges
+        if charge.type.casefold() not in ADD_ON_CHARGE_TYPES and charge.tiers
+    }
     for index, charge in enumerate(schedule.charges):
         path = f"charges[{index}].value"
         kind, value, unit, phase, names_key, tiers = charge_key(charge)
@@ -372,6 +720,12 @@ def validate_schedule(data, pages, start, end, *, reconcile_rows=True):
         ):
             issues.append(f"charges[{index}].tiers: an open-ended tier must be last.")
         amount_cites = [cite for cite in schedule.citations if cite.field == path]
+        if kind in ADD_ON_CHARGE_TYPES:
+            issues.extend(
+                add_on_evidence_issues(
+                    charge, index, schedule.citations, pages, start, end, base_tiers
+                )
+            )
         if charge.value is not None:
             if not amount_cites:
                 issues.append(f"{path}: missing amount citation.")
@@ -654,6 +1008,8 @@ def assemble_schedules(fragments, section, pages):
                     Citation(field="service_phase", page=page, snippet=quote)
                 )
         preserve_base_peak_periods(primary, pages, start, end)
+        preserve_season_columns(primary, pages, start, end)
+        bind_season_tiers(primary, pages, start, end)
     return [item.model_dump() for item in assembled.values()]
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from calendar import monthrange
 from datetime import datetime, timezone
 from functools import lru_cache
 from io import BytesIO
@@ -29,7 +30,7 @@ from api.commodities import COMMODITY_LABELS, Commodity
 log = logging.getLogger(__name__)
 pdf_log = logging.getLogger("uvicorn.error.ratescan.pdf")
 # The workbench already records this version on scans. The active prompt is unchanged.
-PROMPT_VERSION = "poc_v1+workbench_v8"
+PROMPT_VERSION = "poc_v1+workbench_v9"
 ChargePass = Literal["base", "add_on"]
 BASE_CHARGE_TYPES = ("customer", "energy", "demand", "lighting", "other")
 ADD_ON_CHARGE_TYPES = (
@@ -109,6 +110,30 @@ class TimeWindow(BaseModel):
             and (not self.days or set(self.days) == ALL_WEEKDAYS)
             and self.start is None
             and self.end is None
+        )
+
+    def covers_whole_months(self) -> bool:
+        if (
+            not self.months
+            or (self.days and set(self.days) != ALL_WEEKDAYS)
+            or (self.start, self.end) not in {(None, None), ("00:00", "24:00")}
+            or self.timezone
+            or self.holiday_rule
+        ):
+            return False
+        if not self.season_start and not self.season_end:
+            return True
+        if not self.season_start or not self.season_end:
+            return False
+        first, first_day = map(int, self.season_start.split("-"))
+        last, last_day = map(int, self.season_end.split("-"))
+        months = {
+            (first - 1 + step) % 12 + 1 for step in range((last - first) % 12 + 1)
+        }
+        return (
+            first_day == 1
+            and last_day == monthrange(2000, last)[1]
+            and months == set(self.months)
         )
 
 

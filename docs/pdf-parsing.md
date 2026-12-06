@@ -76,6 +76,14 @@ ceiling. An open-ended tier omits the ceiling and belongs at the end of its
 table. The validator reports unresolved period links, billing months that
 disagree with recognized source headings, and an open-ended tier followed by
 another tier. A window restricted only by billing months needs no clock times.
+When a printed month heading and a complete tier table uniquely match a
+charge, RateScan can attach that charge to the source period and cite the
+heading. For recognized two-column energy tables priced by hours of demand,
+RateScan reads both columns directly, sends their layout to the base-rate
+pass, and asks that pass to extract the remaining charges. The original
+table and month headings support the citations. Add-on checks flag
+unsupported percentages, missing billing-basis evidence for the city
+dividend and primary-metering discount, and copied base-rate tiers.
 
 For example, Grand Island 010 has two energy charges. Both begin with the
 first 300 kWh at $0.099/kWh. Additional usage is $0.079/kWh for June–October
@@ -88,9 +96,11 @@ rate and its season. [Grand Island golden record](../data/documents/GrandIslandG
 Exact charge matches compare the charge type, value, billing unit, effective
 phase, linked periods, and ordered tiers. Independent scores measure numeric
 rates, tier boundaries, and charge periods against the reference. Charge
-periods compare resolved windows. In a month-only window, listing all seven
-days has the same effect as leaving the weekday list empty. A missing link
-or an undefined period still receives no period credit. [Golden-record scoring](../api/golden.py)
+periods compare resolved windows. Equivalent windows can match even when
+their display labels differ. A whole-month window can also specify all seven
+days, all-day clock times, or dates that span those same entire months.
+A missing link or an undefined period still receives no period credit.
+[Golden-record scoring](../api/golden.py)
 
 | Symptom | Where to look |
 | --- | --- |
@@ -102,6 +112,8 @@ or an undefined period still receives no period credit. [Golden-record scoring](
 Use `docker compose logs -f api` to follow parser and extraction diagnostics.
 Uvicorn's `--log-level debug` adds per-page character counts. See the
 [model comparison guide](model-comparison.md) for the workbench workflow.
+The [container memory investigation](container-memory.md) records the
+runner-load failure baseline and the next memory experiments.
 
 ## What to look for in new tariffs
 

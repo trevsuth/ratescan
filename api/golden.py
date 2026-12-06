@@ -80,15 +80,15 @@ def reference_key(actual, expected, names):
 
 
 def window_key(window):
-    month_only = window.is_month_only()
+    month_only = window.covers_whole_months()
     return (
-        window.start or "",
-        window.end or "",
+        "" if month_only else window.start or "",
+        "" if month_only else window.end or "",
         () if month_only else tuple(sorted(set(window.days))),
         tuple(sorted(set(window.months))),
         "" if month_only else normalized(window.season or ""),
-        window.season_start or "",
-        window.season_end or "",
+        "" if month_only else window.season_start or "",
+        "" if month_only else window.season_end or "",
         normalized(window.timezone or ""),
         normalized(window.holiday_rule or ""),
     )
@@ -103,6 +103,12 @@ def billing_unit_key(unit):
         if label.startswith(prefix):
             return f"percent of {label[len(prefix) :].removeprefix('the ')}"
     return label
+
+
+def resolved_period_key(linked_periods):
+    if linked_periods and all(windows for _, windows in linked_periods):
+        return tuple(sorted({("", windows) for _, windows in linked_periods}))
+    return linked_periods
 
 
 def charge_keys(schedule):
@@ -120,7 +126,9 @@ def charge_keys(schedule):
             charge.value,
             billing_unit_key(charge.unit),
             applicability.phase or schedule.service_phase,
-            tuple((name, periods.get(name)) for name in sorted(linked_periods)),
+            resolved_period_key(
+                tuple((name, periods.get(name)) for name in sorted(linked_periods))
+            ),
             json.dumps(charge.tiers or [], sort_keys=True),
         )
 

@@ -125,12 +125,20 @@ class GoldenRecordTests(TestCase):
         period["windows"] = [{"months": [6, 7, 8, 9, 10], "season": "Summer"}]
         reference = GoldenRecord.model_validate({"schedules": [schedule]})
         actual = deepcopy(schedule)
+        actual["periods"][0]["name"] = "June through October"
+        for charge in actual["charges"]:
+            if charge["applicability"]["periods"]:
+                charge["applicability"]["periods"] = ["June through October"]
         window = actual["periods"][0]["windows"][0]
         window["season"] = None
         window["days"] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        window.update(
+            start="00:00", end="24:00", season_start="06-01", season_end="10-31"
+        )
         self.assertEqual(
             match_reference(reference, [actual])["components"]["periods"]["matched"], 1
         )
+        self.assertEqual(match_reference(reference, [actual])["charges_matched"], 2)
         window["days"].pop()
         self.assertEqual(
             match_reference(reference, [actual])["components"]["periods"]["matched"], 0
