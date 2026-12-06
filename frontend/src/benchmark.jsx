@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { api, usePoll } from './api.js';
 import { Pairwise } from './pairwise.jsx';
 import { PdfParserSelect, parserLabel } from './pdf-parser.jsx';
+import { CommoditySelect, commodityLabel } from './commodity.jsx';
 
 const active = new Set(['queued', 'running']);
 const suggestedModels = [
@@ -21,12 +22,18 @@ function metricFraction(numerator, denominator) {
 }
 
 function ReferenceResults({ comparison, rows }) {
+  const components = [
+    ['amounts', 'Numeric rates'],
+    ['tier_boundaries', 'Tier boundaries'],
+    ['periods', 'Charge periods'],
+  ];
   return <div className="table-wrap">
     <table>
       <caption>Golden record matches · {comparison.golden_filename}</caption>
       <thead><tr><th>Model</th><th>Expected schedules found</th>
         {comparison.golden_complete_document && <th>Reported schedules matched</th>}
-        <th>Expected charges matched</th><th>Reported charges matched</th></tr></thead>
+        <th>Expected charges matched</th><th>Reported charges matched</th>
+        {components.map(([key, label]) => <th key={key}>{label}</th>)}</tr></thead>
       <tbody>{rows.map(run => {
         const reference = run.reference || {};
         return <tr key={run.model}>
@@ -35,12 +42,17 @@ function ReferenceResults({ comparison, rows }) {
           {comparison.golden_complete_document && <td>{metricFraction(reference.schedules_matched, reference.schedules_reported)}</td>}
           <td>{metricFraction(reference.charges_matched, reference.charges_expected)}</td>
           <td>{metricFraction(reference.charges_matched, reference.charges_reported)}</td>
+          {components.map(([key]) => {
+            const score = reference.components?.[key];
+            return <td key={key}>{metricFraction(score?.matched, score?.expected || null)}</td>;
+          })}
         </tr>;
       })}</tbody>
     </table>
     <p className="meta">{comparison.golden_complete_document
       ? 'The reference covers the full document. Extra schedules and charges count against reported matches.'
       : 'The reference covers selected schedules. Reported charge matches count only charges in those schedules.'}</p>
+    <p className="meta">Component scores count matching reference values independently within each schedule and charge type.</p>
   </div>;
 }
 
@@ -81,6 +93,7 @@ export function Benchmark({ scanRunning }) {
   const [chosenModels, setModels] = useState([]);
   const [file, setFile] = useState(null);
   const [parser, setParser] = useState('docling');
+  const [commodity, setCommodity] = useState('all');
   const [golden, setGolden] = useState(null);
   const goldenPicker = useRef(null);
   const modelInput = useRef(null);
@@ -146,7 +159,7 @@ export function Benchmark({ scanRunning }) {
     setBusy(true);
     setError('');
     try {
-      const query = new URLSearchParams({ filename: file.name, parser });
+      const query = new URLSearchParams({ filename: file.name, parser, commodity });
       models.forEach(model => query.append('model', model));
       const payload = golden ? new FormData() : file;
       if (golden) {
@@ -236,6 +249,7 @@ export function Benchmark({ scanRunning }) {
             <input type="file" aria-label="Comparison PDF" accept=".pdf,application/pdf" onChange={event => setFile(event.target.files[0] || null)} />
           </label>
           <PdfParserSelect value={parser} onChange={setParser} />
+          <CommoditySelect value={commodity} onChange={setCommodity} />
           <p className="meta">Validation is on for every model. Text-based PDF, up to 30 MB and 500 pages.</p>
           <p className="validation-option">Golden record (optional)</p>
           <label className="file-picker"><span>{golden?.name || 'Choose a golden-record JSON file'}</span>
@@ -260,7 +274,7 @@ export function Benchmark({ scanRunning }) {
       <label>Run <select value={selected || ''} onChange={event => setSelected(event.target.value)}>
         {!history.some(item => item.benchmark_id === selected) && <option value={selected || ''}>{selected ? 'Loading comparison…' : 'No comparisons yet'}</option>}
         {history.map(item => <option key={item.benchmark_id} value={item.benchmark_id}>
-          {item.filename} · {parserLabel(item.parser)} · {new Date(item.created_at).toLocaleString()} · {item.status}
+          {item.filename} · {parserLabel(item.parser)} · {commodityLabel(item.commodity)} · {new Date(item.created_at).toLocaleString()} · {item.status}
         </option>)}
       </select></label>
       {result && <>

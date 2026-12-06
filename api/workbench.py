@@ -21,9 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 from pymongo.errors import PyMongoError
 from pypdf.errors import PdfReadError
 
+from api.commodities import Commodity, CommodityScope, commodity_pages
 from api.extraction import (
+    CHARGE_TYPES,
     DEFAULT_PDF_PARSER,
     PROMPT_VERSION,
+    ChargePass,
     ExtractionPayload,
     PdfParser,
     build_prompt,
@@ -36,6 +39,8 @@ from api.tariffs import (
     code_key,
     document_map,
     extraction_ranges,
+    numbered_schedule_excerpts,
+    seasonal_column_context,
     validate_schedule,
 )
 
@@ -143,6 +148,7 @@ class Workbench:
         *,
         model=MODEL,
         parser: PdfParser = DEFAULT_PDF_PARSER,
+        commodity: CommodityScope = "all",
     ):
         started = perf_counter()
 
@@ -164,7 +170,7 @@ class Workbench:
                 parser=parser,
                 job_id=scan_id,
                 page_range=(target["page_start"], target["page_end"])
-                if target
+                if target and commodity == "all"
                 else None,
             )
             del pdf
@@ -173,7 +179,14 @@ class Workbench:
                     "The PDF has no readable text. Upload a text-based PDF."
                 )
             await self.update_scan(scan_id, status="mapping")
-            mapping = [target] if target else document_map(pages)
+            trusted_pages, excluded_pages = set(), set()
+            if commodity != "all":
+                pages, trusted_pages, excluded_pages = commodity_pages(pages, commodity)
+            mapping = (
+                [target]
+                if target
+                else document_map(pages, excluded_pages=excluded_pages)
+            )
             batches = list(extraction_ranges(pages, mapping))
             await self.update_scan(
                 scan_id,
@@ -205,39 +218,71 @@ class Workbench:
             for section in mapping:
                 fragments = []
                 errors = []
-                for start, end in extraction_ranges(pages, [section]):
+                section_pages = pages
+                if section.get("split_by_schedule"):
+                    index = section["page_start"] - 1
+                    excerpt = numbered_schedule_excerpts(pages[index]).get(
+                        section["code"]
+                    )
+                    if excerpt is None:
+                        raise ValueError(
+                            f"Could not locate schedule {section['code']} on page {index + 1}."
+                        )
+                    section_pages = pages.copy()
+                    section_pages[index] = excerpt
+                for start, end in extraction_ranges(section_pages, [section]):
                     await self.update_scan(
                         scan_id, page_start=start + 1, page_end=end + 1
                     )
-                    try:
-                        fragments.extend(
-                            await self.extract(
-                                pages,
-                                start,
-                                end,
-                                model=model,
-                                code=section["code"]
-                                if section["kind"] == "schedule"
-                                else None,
+                    scope = (
+                        {
+                            "commodity": commodity,
+                            "commodity_confirmed": all(
+                                page in trusted_pages
+                                for page in range(start + 1, end + 2)
+                            ),
+                        }
+                        if commodity != "all"
+                        else {}
+                    )
+                    for charge_pass in CHARGE_TYPES:
+                        try:
+                            fragments.extend(
+                                await self.extract(
+                                    section_pages,
+                                    start,
+                                    end,
+                                    model=model,
+                                    code=section["code"]
+                                    if section["kind"] == "schedule"
+                                    else None,
+                                    charge_pass=charge_pass,
+                                    **scope,
+                                )
                             )
-                        )
-                    except (httpx.HTTPError, ValueError, KeyError):
-                        log.exception(
-                            "Extraction failed for scan %s, pages %d–%d",
-                            scan_id,
-                            start + 1,
-                            end + 1,
-                        )
-                        errors.append(
-                            f"Ollama could not extract pages {start + 1}–{end + 1}."
-                        )
-                        failures += 1
+                        except (httpx.HTTPError, ValueError, KeyError):
+                            log.exception(
+                                "%s extraction failed for scan %s, pages %d–%d, schedule %s",
+                                charge_pass,
+                                scan_id,
+                                start + 1,
+                                end + 1,
+                                section.get("code"),
+                            )
+                            location = (
+                                f"schedule {section['code']} on page {start + 1}"
+                                if section.get("split_by_schedule")
+                                else f"pages {start + 1}–{end + 1}"
+                            )
+                            label = "Base-rate" if charge_pass == "base" else "Add-on"
+                            errors.append(f"{label} extraction failed for {location}.")
+                            failures += 1
                     completed += 1
                     await self.update_scan(scan_id, completed=completed)
                 if section["kind"] == "non_schedule":
                     continue
                 start, end = section["page_start"] - 1, section["page_end"] - 1
-                schedules = assemble_schedules(fragments, section, pages)
+                schedules = assemble_schedules(fragments, section, section_pages)
                 if not schedules and section["kind"] == "schedule" and not errors:
                     errors.append("No schedule was returned for this mapped range.")
                     failures += 1
@@ -248,11 +293,13 @@ class Workbench:
                     "page_end": end + 1,
                     "schedules": [],
                 }
+                if section.get("split_by_schedule"):
+                    result["schedule_code"] = section["code"]
                 for schedule in schedules:
                     checks = (
                         validate_schedule(
                             schedule,
-                            pages,
+                            section_pages,
                             start,
                             end,
                             reconcile_rows=len(schedules) == 1
@@ -309,13 +356,36 @@ class Workbench:
             log.exception("Scan %s failed", scan_id)
             await finish("failed", error="Scan failed. Check the API logs.")
 
-    async def extract(self, pages, start, end, *, code=None, model=MODEL):
+    async def extract(
+        self,
+        pages,
+        start,
+        end,
+        *,
+        code=None,
+        model=MODEL,
+        commodity: Commodity | None = None,
+        commodity_confirmed=False,
+        charge_pass: ChargePass | None = None,
+    ):
         excerpt = collapse_ws(
             "\n".join(
                 f"--- PAGE {i + 1} ---\n{pages[i]}" for i in range(start, end + 1)
             )
         )
-        prompt = build_prompt(excerpt)
+        prompt = build_prompt(excerpt, commodity=commodity, charge_pass=charge_pass)
+        if charge_pass == "base" and code:
+            prompt = seasonal_column_context(pages, start, end) + prompt
+        schema = ExtractionPayload.model_json_schema()
+        if charge_pass:
+            schema["$defs"]["Charge"]["properties"]["type"]["enum"] = list(
+                CHARGE_TYPES[charge_pass]
+            )
+        if commodity_confirmed and commodity:
+            prompt = (
+                f"The document map confirms commodity {commodity!r} for this excerpt.\n"
+                + prompt
+            )
         if code:
             prompt = (
                 f"The document map expects schedule {code} on these pages. "
@@ -329,7 +399,7 @@ class Workbench:
             json={
                 "model": model,
                 "prompt": prompt,
-                "format": ExtractionPayload.model_json_schema(),
+                "format": schema,
                 "stream": False,
                 "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 2400},
             },
@@ -340,6 +410,21 @@ class Workbench:
         if body.get("done_reason") == "length":
             raise ValueError("Model output reached the token limit")
         payload = ExtractionPayload.model_validate_json(body["response"])
+        if charge_pass and any(
+            charge.type not in CHARGE_TYPES[charge_pass]
+            for schedule in payload.schedules
+            for charge in schedule.charges
+        ):
+            raise ValueError(f"Model returned a charge outside the {charge_pass} pass.")
+        if commodity:
+            selected = []
+            for item in payload.schedules:
+                if item.commodity == commodity or (
+                    commodity_confirmed and item.commodity is None
+                ):
+                    item.commodity = commodity
+                    selected.append(item.model_dump())
+            return selected
         return [item.model_dump() for item in payload.schedules]
 
 
@@ -444,6 +529,7 @@ async def start_scan(
     validate: bool = True,
     model: str = MODEL,
     parser: PdfParser = DEFAULT_PDF_PARSER,
+    commodity: CommodityScope = "all",
 ):
     if request.headers.get("content-type", "").split(";")[0] != "application/pdf":
         raise HTTPException(415, "Upload a PDF file.")
@@ -472,6 +558,7 @@ async def start_scan(
                 "filename": upload_filename(request),
                 "model": model,
                 "parser": parser,
+                "commodity": commodity,
                 "prompt_version": PROMPT_VERSION,
                 "source_id": scan_id,
                 "validation_enabled": validate,
@@ -483,7 +570,10 @@ async def start_scan(
             }
         )
         workbench.launch(
-            scan_id, workbench.scan(scan_id, pdf, validate, model=model, parser=parser)
+            scan_id,
+            workbench.scan(
+                scan_id, pdf, validate, model=model, parser=parser, commodity=commodity
+            ),
         )
         return {"scan_id": scan_id}
 
@@ -618,7 +708,11 @@ async def get_pdf(scan_id: str, request: Request):
 
 @router.post("/scans/{scan_id}/retry", status_code=202)
 async def retry_schedule(
-    scan_id: str, page_start: int, request: Request, validate: bool = True
+    scan_id: str,
+    page_start: int,
+    request: Request,
+    validate: bool = True,
+    schedule_code: str | None = None,
 ):
     if request.headers.get("content-type", "").split(";")[0] != "application/json":
         raise HTTPException(415, "Expected a JSON request.")
@@ -629,18 +723,21 @@ async def retry_schedule(
                 409, "Wait for the current scan, comparison, or download to finish."
             )
         original = await scan_record(workbench.db, scan_id)
-        target = next(
-            (
-                item
-                for item in original.get("document_map", [])
-                if item["page_start"] == page_start and item["kind"] != "non_schedule"
-            ),
-            None,
-        )
-        if target is None:
+        targets = [
+            item
+            for item in original.get("document_map", [])
+            if item["page_start"] == page_start
+            and item["kind"] != "non_schedule"
+            and (schedule_code is None or item.get("code") == schedule_code)
+        ]
+        if not targets:
             raise HTTPException(404, "Mapped range not found.")
+        if len(targets) > 1:
+            raise HTTPException(422, "Choose the schedule code to retry on this page.")
+        target = targets[0]
         model = original.get("model") or MODEL
         parser = original.get("parser", "pypdf")
+        commodity = original.get("commodity", "all")
         await require_scan_model(workbench, model)
         source_id = original.get("source_id", scan_id)
         pdf = await load_pdf(workbench.db, source_id)
@@ -654,6 +751,7 @@ async def retry_schedule(
                 "filename": original["filename"],
                 "model": model,
                 "parser": parser,
+                "commodity": commodity,
                 "prompt_version": PROMPT_VERSION,
                 "validation_enabled": validate,
                 "created_at": now_iso(),
@@ -665,7 +763,15 @@ async def retry_schedule(
         )
         workbench.launch(
             retry_id,
-            workbench.scan(retry_id, pdf, validate, target, model=model, parser=parser),
+            workbench.scan(
+                retry_id,
+                pdf,
+                validate,
+                target,
+                model=model,
+                parser=parser,
+                commodity=commodity,
+            ),
         )
         return {"scan_id": retry_id}
 

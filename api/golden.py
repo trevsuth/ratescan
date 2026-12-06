@@ -6,21 +6,29 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
-from api.extraction import ChargeApplicability, RatePeriod, Schedule
+from api.commodities import Commodity
+from api.extraction import (
+    BillingUnit,
+    ChargeApplicability,
+    RatePeriod,
+    Schedule,
+    StoredTier,
+)
 from api.tariffs import code_key, normalized
 
 
 class GoldenCharge(BaseModel):
     type: Annotated[str, Field(min_length=1)]
     value: FiniteFloat | None
-    unit: str | None = None
+    unit: BillingUnit | None = None
     applicability: ChargeApplicability = Field(default_factory=ChargeApplicability)
-    tiers: list | None = None
+    tiers: list[StoredTier] | None = None
 
 
 class GoldenSchedule(BaseModel):
     schedule_name: Annotated[str, Field(min_length=1)]
     schedule_code: str | None = None
+    commodity: Commodity | None = None
     service_phase: Literal[1, 3] | None = None
     periods: list[RatePeriod] = Field(default_factory=list)
     charges: list[GoldenCharge]
@@ -72,17 +80,35 @@ def reference_key(actual, expected, names):
 
 
 def window_key(window):
+    month_only = window.covers_whole_months()
     return (
-        window.start or "",
-        window.end or "",
-        tuple(sorted(set(window.days))),
+        "" if month_only else window.start or "",
+        "" if month_only else window.end or "",
+        () if month_only else tuple(sorted(set(window.days))),
         tuple(sorted(set(window.months))),
-        normalized(window.season or ""),
-        window.season_start or "",
-        window.season_end or "",
+        "" if month_only else normalized(window.season or ""),
+        "" if month_only else window.season_start or "",
+        "" if month_only else window.season_end or "",
         normalized(window.timezone or ""),
         normalized(window.holiday_rule or ""),
     )
+
+
+def billing_unit_key(unit):
+    label = normalized(unit or "")
+    for prefix in ("usd/", "$/"):
+        if label.startswith(prefix):
+            return f"per {label[len(prefix) :].strip()}"
+    for prefix in ("% of ", "percentage of ", "percent of "):
+        if label.startswith(prefix):
+            return f"percent of {label[len(prefix) :].removeprefix('the ')}"
+    return label
+
+
+def resolved_period_key(linked_periods):
+    if linked_periods and all(windows for _, windows in linked_periods):
+        return tuple(sorted({("", windows) for _, windows in linked_periods}))
+    return linked_periods
 
 
 def charge_keys(schedule):
@@ -98,11 +124,41 @@ def charge_keys(schedule):
         yield (
             normalized(charge.type),
             charge.value,
-            normalized(charge.unit or ""),
+            billing_unit_key(charge.unit),
             applicability.phase or schedule.service_phase,
-            tuple((name, periods.get(name)) for name in sorted(linked_periods)),
+            resolved_period_key(
+                tuple((name, periods.get(name)) for name in sorted(linked_periods))
+            ),
             json.dumps(charge.tiers or [], sort_keys=True),
         )
+
+
+def component_counts(charges):
+    amounts, boundaries, periods = Counter(), Counter(), Counter()
+    for (schedule, charge), count in charges.items():
+        kind, value, _, _, linked_periods, tiers_json = charge
+        if value is not None and tiers_json == "[]":
+            amounts[schedule, kind, None, value] += count
+        for index, tier in enumerate(json.loads(tiers_json)):
+            if (
+                not isinstance(tier, dict)
+                or not {"basis", "limit", "value"} <= tier.keys()
+            ):
+                continue
+            basis = tier["basis"]
+            boundary = tier.get("upper_bound")
+            rate = tier["value"]
+            if not isinstance(basis, str) or not isinstance(rate, (int, float)):
+                continue
+            if boundary is not None and not isinstance(boundary, (int, float)):
+                continue
+            amounts[schedule, kind, index, rate] += count
+            boundaries[schedule, kind, index, normalized(basis), boundary] += count
+        if linked_periods and all(windows for _, windows in linked_periods):
+            periods[
+                schedule, kind, tuple(sorted(windows for _, windows in linked_periods))
+            ] += count
+    return {"amounts": amounts, "tier_boundaries": boundaries, "periods": periods}
 
 
 def match_reference(reference, results):
@@ -126,6 +182,8 @@ def match_reference(reference, results):
             continue
         matched_schedules.add(key)
         matched_candidates.update((key, charge) for charge in charge_keys(actual))
+    expected_components = component_counts(expected_charges)
+    actual_components = component_counts(matched_candidates)
     return {
         "schedules_matched": len(matched_schedules),
         "schedules_expected": len(expected),
@@ -134,4 +192,11 @@ def match_reference(reference, results):
         "charges_expected": sum(expected_charges.values()),
         "charges_reported": sum(matched_candidates.values())
         + (extra_charges if reference.complete_document else 0),
+        "components": {
+            name: {
+                "matched": sum((expected & actual_components[name]).values()),
+                "expected": sum(expected.values()),
+            }
+            for name, expected in expected_components.items()
+        },
     }

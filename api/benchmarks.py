@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile
 
+from api.commodities import CommodityScope
 from api.extraction import (
     DEFAULT_PDF_PARSER,
     PdfParser,
@@ -195,7 +196,12 @@ async def benchmark_input(request):
 
 
 async def run_benchmark(
-    workbench, benchmark_id, models, pdf, parser: PdfParser = DEFAULT_PDF_PARSER
+    workbench,
+    benchmark_id,
+    models,
+    pdf,
+    parser: PdfParser = DEFAULT_PDF_PARSER,
+    commodity: CommodityScope = "all",
 ):
     db = workbench.db
     status = "completed"
@@ -217,6 +223,7 @@ async def run_benchmark(
                     "benchmark_id": benchmark_id,
                     "model": model,
                     "parser": parser,
+                    "commodity": commodity,
                     "filename": "Comparison input",
                     "status": "queued",
                     "total": 0,
@@ -224,7 +231,9 @@ async def run_benchmark(
                     "results": [],
                 }
             )
-            await workbench.scan(scan_id, pdf, model=model, parser=parser)
+            await workbench.scan(
+                scan_id, pdf, model=model, parser=parser, commodity=commodity
+            )
     except asyncio.CancelledError:
         status = "stopped" if workbench.stop_requested else "failed"
         raise
@@ -243,6 +252,7 @@ async def start_benchmark(
     request: Request,
     model: Annotated[list[str], Query(min_length=2, max_length=4)],
     parser: PdfParser = DEFAULT_PDF_PARSER,
+    commodity: CommodityScope = "all",
 ):
     if len(set(model)) != len(model):
         raise HTTPException(422, "Choose distinct models.")
@@ -255,6 +265,17 @@ async def start_benchmark(
         if set(model) - set(await installed_models(workbench)):
             raise HTTPException(422, "Choose models installed on this Ollama server.")
         pdf, golden, golden_filename = await benchmark_input(request)
+        if golden is not None and commodity != "all":
+            golden.schedules = [
+                schedule
+                for schedule in golden.schedules
+                if schedule.commodity in {None, commodity}
+            ]
+            if not golden.schedules:
+                raise HTTPException(
+                    422,
+                    "The golden record contains no schedules for the selected commodity.",
+                )
         benchmark_id = uuid4().hex
         await save_pdf(workbench.db, benchmark_id, pdf)
         await workbench.db.benchmarks.insert_one(
@@ -265,6 +286,7 @@ async def start_benchmark(
                 "document_sha256": hashlib.sha256(pdf).hexdigest(),
                 "models": model,
                 "parser": parser,
+                "commodity": commodity,
                 "status": "queued",
                 "created_at": now_iso(),
                 **(
@@ -279,7 +301,7 @@ async def start_benchmark(
         )
         workbench.launch(
             benchmark_id,
-            run_benchmark(workbench, benchmark_id, model, pdf, parser),
+            run_benchmark(workbench, benchmark_id, model, pdf, parser, commodity),
             kind="benchmark",
         )
     return {"benchmark_id": benchmark_id}

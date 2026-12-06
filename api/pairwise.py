@@ -24,11 +24,11 @@ class JudgeResult(BaseModel):
 
 
 def charge_row(schedule, charge, signature, index, page_range):
-    _, _, _, phase, periods, _ = signature
+    _, _, _, phase, _, _ = signature
+    linked = {normalized(name) for name in charge.applicability.periods}
     evidence = []
     if hasattr(schedule, "citations"):
         prefix = f"charges[{index}]"
-        linked = {name for name, _ in periods}
         evidence.extend(
             cite.model_dump()
             for cite in schedule.citations
@@ -54,7 +54,7 @@ def charge_row(schedule, charge, signature, index, page_range):
                 ]
             }
             for period in schedule.periods
-            if normalized(period.name) in {name for name, _ in periods}
+            if normalized(period.name) in linked
         ],
         "period_names": charge.applicability.periods,
         "tiers": charge.tiers,

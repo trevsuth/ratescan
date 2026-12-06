@@ -338,9 +338,10 @@ class ApiTests(IsolatedAsyncioTestCase):
         self.db.scans.insert_one = AsyncMock()
         completed = []
 
-        async def scan(_, pdf, *, model, parser):
+        async def scan(_, pdf, *, model, parser, commodity):
             self.assertEqual(pdf, b"%PDF-same")
             self.assertEqual(parser, "markitdown")
+            self.assertEqual(commodity, "power")
             self.assertEqual(workbench.job_kind, "benchmark")
             completed.append(model)
 
@@ -349,7 +350,7 @@ class ApiTests(IsolatedAsyncioTestCase):
             patch.object(workbench, "scan", side_effect=scan),
         ):
             response = await self.client.post(
-                "/v1/benchmarks?model=b&model=a&filename=fixture.pdf&parser=markitdown",
+                "/v1/benchmarks?model=b&model=a&filename=fixture.pdf&parser=markitdown&commodity=power",
                 headers={"Content-Type": "application/pdf"},
                 content=b"%PDF-same",
             )
@@ -359,6 +360,7 @@ class ApiTests(IsolatedAsyncioTestCase):
         record = self.db.benchmarks.insert_one.await_args.args[0]
         self.assertEqual(record["filename"], "fixture.pdf")
         self.assertEqual(record["parser"], "markitdown")
+        self.assertEqual(record["commodity"], "power")
         self.assertEqual(len(record["document_sha256"]), 64)
         self.assertEqual(
             self.db.benchmarks.update_one.await_args.args[1]["$set"]["status"],
@@ -554,7 +556,7 @@ class ApiTests(IsolatedAsyncioTestCase):
             await workbench.scan_task
         scan_id = response.json()["scan_id"]
         scan.assert_awaited_once_with(
-            scan_id, pdf, False, model="example:7b", parser="docling"
+            scan_id, pdf, False, model="example:7b", parser="docling", commodity="all"
         )
         save_pdf.assert_awaited_once_with(self.db, scan_id, pdf)
         self.assertEqual(
@@ -638,10 +640,64 @@ class ApiTests(IsolatedAsyncioTestCase):
         retry_id = response.json()["scan_id"]
         load.assert_awaited_once_with(self.db, "source")
         scan.assert_awaited_once_with(
-            retry_id, b"%PDF-", False, section, model="example:7b", parser="pypdf"
+            retry_id,
+            b"%PDF-",
+            False,
+            section,
+            model="example:7b",
+            parser="pypdf",
+            commodity="all",
         )
         self.assertEqual(
             self.db.scans.insert_one.await_args.args[0]["parent_scan_id"], "original"
+        )
+
+    async def test_retry_selects_a_schedule_when_several_share_a_page(self):
+        workbench = app.state.workbench
+        sections = [
+            {
+                "kind": "schedule",
+                "code": code,
+                "page_start": 1,
+                "page_end": 1,
+                "split_by_schedule": True,
+            }
+            for code in ("010", "030")
+        ]
+        self.db.scans.find_one = AsyncMock(
+            return_value={
+                "_id": "original",
+                "doc_id": "document",
+                "filename": "tariff.pdf",
+                "model": "example:7b",
+                "parser": "docling",
+                "commodity": "power",
+                "document_map": sections,
+            }
+        )
+        self.db.scans.insert_one = AsyncMock()
+        headers = {"Content-Type": "application/json"}
+        url = "/v1/scans/original/retry?page_start=1"
+        with (
+            patch.object(workbench, "installed_models", return_value=["example:7b"]),
+            patch.object(workbench, "scan", new_callable=AsyncMock) as scan,
+            patch("api.workbench.load_pdf", return_value=b"%PDF-"),
+        ):
+            ambiguous = await self.client.post(url, headers=headers)
+            self.assertEqual(ambiguous.status_code, 422)
+            response = await self.client.post(
+                url + "&schedule_code=030", headers=headers
+            )
+            self.assertEqual(response.status_code, 202)
+            await workbench.scan_task
+        scan.assert_awaited_once_with(
+            response.json()["scan_id"],
+            b"%PDF-",
+            True,
+            sections[1],
+            model="example:7b",
+            parser="docling",
+            commodity="power",
         )
 
     async def test_review_records_approval_and_rejects_changed_revision(self):

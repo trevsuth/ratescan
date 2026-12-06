@@ -5,6 +5,7 @@ from unittest import TestCase
 from pydantic import ValidationError
 
 from api.benchmarks import metrics_for
+from api.extraction import ExtractionPayload
 from api.golden import GoldenRecord, match_reference
 
 EXAMPLE = (
@@ -26,6 +27,72 @@ class GoldenRecordTests(TestCase):
         self.assertEqual(score["schedules_matched"], 1)
         self.assertEqual(score["charges_matched"], 0)
         self.assertEqual(score["charges_expected"], 2)
+
+    def test_tier_components_score_independently_of_season_and_billing_unit(self):
+        schedule = deepcopy(self.schedule)
+        schedule["charges"] = [
+            {
+                "type": "energy",
+                "value": None,
+                "unit": "per kWh",
+                "applicability": {"periods": [schedule["periods"][0]["name"]]},
+                "tiers": [
+                    {"basis": "kWh", "upper_bound": 300, "value": 0.099},
+                    {"basis": "kWh", "upper_bound": None, "value": 0.079},
+                ],
+            }
+        ]
+        reference = GoldenRecord.model_validate({"schedules": [schedule]})
+        actual = deepcopy(schedule)
+        actual["charges"][0]["unit"] = "USD/kWh"
+        self.assertEqual(match_reference(reference, [actual])["charges_matched"], 1)
+        actual["charges"][0]["applicability"]["periods"] = []
+        actual["charges"][0]["tiers"][0]["upper_bound"] = 250
+        score = match_reference(reference, [actual])
+        self.assertEqual(score["charges_matched"], 0)
+        self.assertEqual(
+            score["components"],
+            {
+                "amounts": {"matched": 2, "expected": 2},
+                "tier_boundaries": {"matched": 1, "expected": 2},
+                "periods": {"matched": 0, "expected": 1},
+            },
+        )
+
+    def test_generation_schema_uses_typed_tiers_while_legacy_references_load(self):
+        schema = ExtractionPayload.model_json_schema()["$defs"]
+        self.assertEqual(
+            schema["Charge"]["properties"]["tiers"]["anyOf"][0]["items"],
+            {
+                "anyOf": [
+                    {"$ref": "#/$defs/BoundedTier"},
+                    {"$ref": "#/$defs/OpenEndedTier"},
+                ]
+            },
+        )
+        self.assertCountEqual(
+            schema["BoundedTier"]["required"],
+            ["limit", "basis", "upper_bound", "value"],
+        )
+        self.assertNotIn("upper_bound", schema["OpenEndedTier"]["properties"])
+        self.schedule["charges"][0]["tiers"] = [{"up_to_kwh": 300, "value": 0.099}]
+        reference = GoldenRecord.model_validate({"schedules": [self.schedule]})
+        self.assertEqual(
+            reference.schedules[0].charges[0].tiers,
+            [{"limit": "bounded", "basis": "kWh", "upper_bound": 300, "value": 0.099}],
+        )
+
+    def test_open_ended_tier_cannot_have_a_bound_and_timed_charge_needs_a_link(self):
+        charge = self.schedule["charges"][0]
+        charge["applicability"] = {"timing": "periods"}
+        with self.assertRaisesRegex(ValidationError, "at least one period name"):
+            GoldenRecord.model_validate({"schedules": [self.schedule]})
+        charge["applicability"] = {"timing": "all_year"}
+        charge["tiers"] = [
+            {"limit": "open_ended", "upper_bound": 600, "basis": "kWh", "value": 0.079}
+        ]
+        with self.assertRaises(ValidationError):
+            GoldenRecord.model_validate({"schedules": [self.schedule]})
 
     def test_subset_ignores_unlisted_schedules_and_counts_duplicate_charges(self):
         extra = {**self.schedule, "schedule_code": "RS", "schedule_name": "Other"}
@@ -51,6 +118,43 @@ class GoldenRecordTests(TestCase):
         self.assertEqual(
             match_reference(self.reference, [actual])["schedules_matched"], 0
         )
+
+    def test_month_only_period_scores_ignore_a_redundant_full_week(self):
+        schedule = deepcopy(self.schedule)
+        period = schedule["periods"][0]
+        period["windows"] = [{"months": [6, 7, 8, 9, 10], "season": "Summer"}]
+        reference = GoldenRecord.model_validate({"schedules": [schedule]})
+        actual = deepcopy(schedule)
+        actual["periods"][0]["name"] = "June through October"
+        for charge in actual["charges"]:
+            if charge["applicability"]["periods"]:
+                charge["applicability"]["periods"] = ["June through October"]
+        window = actual["periods"][0]["windows"][0]
+        window["season"] = None
+        window["days"] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        window.update(
+            start="00:00", end="24:00", season_start="06-01", season_end="10-31"
+        )
+        self.assertEqual(
+            match_reference(reference, [actual])["components"]["periods"]["matched"], 1
+        )
+        self.assertEqual(match_reference(reference, [actual])["charges_matched"], 2)
+        window["days"].pop()
+        self.assertEqual(
+            match_reference(reference, [actual])["components"]["periods"]["matched"], 0
+        )
+
+    def test_percent_unit_alias_preserves_the_printed_magnitude(self):
+        schedule = deepcopy(self.schedule)
+        schedule["charges"] = [
+            {"type": "city_dividend", "value": 5, "unit": "percent of total bill"}
+        ]
+        reference = GoldenRecord.model_validate({"schedules": [schedule]})
+        actual = deepcopy(schedule)
+        actual["charges"][0]["unit"] = "% of the total bill"
+        self.assertEqual(match_reference(reference, [actual])["charges_matched"], 1)
+        actual["charges"][0]["value"] = 0.05
+        self.assertEqual(match_reference(reference, [actual])["charges_matched"], 0)
 
     def test_rejects_duplicate_schedule_codes_and_undefined_periods(self):
         with self.assertRaisesRegex(ValidationError, "unique codes"):
