@@ -51,11 +51,23 @@ schedules on the same page can be retried separately. [Document mapping](../api/
 
 ## 3. Extract and validate structured rates
 
-RateScan sends each excerpt to Ollama with PDF page markers, the expected
-schedule code if known, extraction instructions, and a JSON schema. It
-assembles returned fragments and checks citations against the parsed source
-page. Where the document map confirms an in-page heading, RateScan can fill
-in a missing schedule code from that heading. [Scan workflow](../api/workbench.py)
+RateScan sends each excerpt to Ollama twice with PDF page markers, the expected
+schedule code if known, and a schema scoped to the pass:
+
+- **Base rates** covers customer, energy, demand, lighting, and other core prices.
+- **Add-ons** covers minimum bills, discounts, riders, and adjustments, including
+  shared provisions carried into the excerpt.
+
+RateScan merges the fragments by schedule, deduplicates matching charges, and
+updates charge citation indices as it merges. Validation flags conflicting
+amounts or tiers that share a charge type, billing unit, and applicability.
+A failed pass is recorded separately and the other pass can still contribute
+results. The progress count is still the number of excerpts. Where the
+document map confirms an in-page heading, RateScan can fill in a missing
+schedule code from that heading. For a mapped schedule with an explicit,
+unambiguous service-phase statement, it can also fill in the schedule phase
+and cite the original page. A conflicting extracted phase stays visible for
+review. [Scan workflow](../api/workbench.py)
 
 For seasonal tier tables, use one charge per distinct set of rates. Give each
 charge a period link, define its billing months when the tariff lists them,

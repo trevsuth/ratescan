@@ -29,7 +29,25 @@ from api.commodities import COMMODITY_LABELS, Commodity
 log = logging.getLogger(__name__)
 pdf_log = logging.getLogger("uvicorn.error.ratescan.pdf")
 # The workbench already records this version on scans. The active prompt is unchanged.
-PROMPT_VERSION = "poc_v1+workbench_v7"
+PROMPT_VERSION = "poc_v1+workbench_v8"
+ChargePass = Literal["base", "add_on"]
+BASE_CHARGE_TYPES = ("customer", "energy", "demand", "lighting", "other")
+ADD_ON_CHARGE_TYPES = (
+    "minimum_bill",
+    "minimum_bill_horsepower_rate",
+    "power_cost_adjustment",
+    "city_dividend",
+    "primary_metering_discount",
+    "transformer_ownership_discount",
+    "adjustment",
+    "discount",
+    "rider",
+    "surcharge",
+    "credit",
+    "fee",
+    "tax",
+)
+CHARGE_TYPES = {"base": BASE_CHARGE_TYPES, "add_on": ADD_ON_CHARGE_TYPES}
 PdfParser = Literal["pypdf", "markitdown", "docling"]
 DEFAULT_PDF_PARSER: PdfParser = "docling"
 
@@ -236,7 +254,12 @@ class ExtractionPayload(BaseModel):
     schedules: List[Schedule]
 
 
-def build_prompt(schedule_text: str, *, commodity: Commodity | None = None) -> str:
+def build_prompt(
+    schedule_text: str,
+    *,
+    commodity: Commodity | None = None,
+    charge_pass: ChargePass | None = None,
+) -> str:
     log.debug("Building extraction prompt (chars=%d)", len(schedule_text))
 
     # Keep the schema concrete and small-model-friendly.
@@ -334,6 +357,33 @@ def build_prompt(schedule_text: str, *, commodity: Commodity | None = None) -> s
         "timing": "all_year|periods",
         "periods": ["exact period names"],
     }
+    charge_scope = (
+        "- Include customer charge, energy charge, and demand charge if present."
+    )
+    if charge_pass:
+        schedule_hint["charges"][0]["type"] = "|".join(CHARGE_TYPES[charge_pass])
+        if charge_pass == "base":
+            charge_scope = (
+                "- Extract the core customer, energy, demand, and lighting prices. "
+                "Leave minimum bills, discounts, adjustments, and riders for the add-on pass.\n"
+                "- Read each labeled seasonal table on its own. For two seasons with different "
+                "rates, return two energy charge objects. Each carries just that season's tiers "
+                "and one period name. Start a new charge after an open-ended tier."
+            )
+        else:
+            charge_scope = (
+                "- Extract add-ons only: minimum bills, discounts, riders, and adjustments. "
+                "Scan the whole excerpt, including prose and shared provisions. "
+                "Use an empty schedules array when there are no add-ons.\n"
+                "- A fixed minimum bill is a minimum_bill even when it equals the customer charge. "
+                "Use power_cost_adjustment with value null and unit per kWh when the tariff "
+                "references a variable energy adjustment without a fixed amount. "
+                "Use city_dividend for a named city dividend and percent of total bill for its "
+                "unit when that is the stated base. For percent units, record the printed number "
+                "in percentage points, for example 5% becomes value 5. Use positive magnitudes "
+                "for explicitly named discounts. "
+                "Use notes for adjustment formulas, eligibility, or exceptions."
+            )
 
     # IMPORTANT: spell out "no code fences" because many models default to ```json
     return f"""
@@ -354,7 +404,7 @@ CITATION RULES:
 - If you are not confident, use null and do NOT cite.
 
 CHARGE RULES:
-- Include customer charge, energy charge, and demand charge if present.
+{charge_scope}
 - For unit, use the billing basis printed in the tariff, such as "per month" or "per kWh".
 - For tiers such as "First 300 kWh", use limit "bounded" and upper_bound 300. For "All additional kWh", use limit "open_ended" and omit upper_bound. Never invent a ceiling for remaining usage. Set the charge value to null and put numeric rates in the tier values.
 - For a seasonal charge, set applicability.timing to "periods" and list its period name in applicability.periods. Emit a separate charge for each season, even if both have a tier with the same rate. A period defined by June–October billing has a window with months [6, 7, 8, 9, 10]. Include the months from the source when it gives them.

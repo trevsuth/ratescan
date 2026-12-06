@@ -99,6 +99,9 @@ def billing_unit_key(unit):
     for prefix in ("usd/", "$/"):
         if label.startswith(prefix):
             return f"per {label[len(prefix) :].strip()}"
+    for prefix in ("% of ", "percentage of ", "percent of "):
+        if label.startswith(prefix):
+            return f"percent of {label[len(prefix) :].removeprefix('the ')}"
     return label
 
 

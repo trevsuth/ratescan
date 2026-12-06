@@ -6,6 +6,7 @@ from pypdf import PdfReader
 from api.commodities import commodity_pages
 from api.extraction import Schedule
 from api.tariffs import (
+    assemble_schedules,
     document_map,
     extraction_ranges,
     preserve_base_peak_periods,
@@ -19,6 +20,58 @@ SAMPLE = (
 
 
 class TariffTests(TestCase):
+    def test_service_phase_fallback_requires_unambiguous_service_language(self):
+        section = {
+            "kind": "schedule",
+            "code": "010",
+            "page_start": 2,
+            "page_end": 2,
+            "split_by_schedule": True,
+        }
+        fragment = {
+            "schedule_name": "Residential",
+            "schedule_code": "010",
+            "eligibility": {"summary": ""},
+            "charges": [{"type": "customer", "value": 14}],
+            "citations": [],
+        }
+        quote = "Available in single phase"
+        pages = [
+            "Another schedule offers three-phase service.",
+            f"{quote}, through a single meter.",
+        ]
+        schedule = assemble_schedules([fragment], section, pages)[0]
+        self.assertEqual(schedule["service_phase"], 1)
+        self.assertEqual(
+            schedule["citations"],
+            [{"field": "service_phase", "page": 2, "snippet": quote}],
+        )
+        for text in (
+            "Single-phase motors are allowed.",
+            "Service is not available in single phase.",
+            "Available in three or single phase.",
+            f"{quote}. Three-phase service is also available.",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    assemble_schedules([fragment], section, ["", text])[0][
+                        "service_phase"
+                    ]
+                )
+        pages[1] = (
+            "Service shall be supplied at a nominal voltage of 480 Volts, three-phase only."
+        )
+        self.assertEqual(
+            assemble_schedules([fragment], section, pages)[0]["service_phase"], 3
+        )
+        fragment["service_phase"] = 1
+        schedule = assemble_schedules([fragment], section, pages)[0]
+        self.assertEqual(schedule["service_phase"], 1)
+        self.assertIn(
+            "service_phase: the service statement specifies 3-phase service.",
+            validate_schedule(schedule, pages, 1, 1)["issues"],
+        )
+
     def test_commodity_filter_preserves_page_numbers_and_skips_other_sections(self):
         pages = [
             "## ELECTRIC RATE SCHEDULE\n010, RESIDENTIAL SERVICE\nPower prices",

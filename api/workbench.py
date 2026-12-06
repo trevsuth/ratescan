@@ -23,8 +23,10 @@ from pypdf.errors import PdfReadError
 
 from api.commodities import Commodity, CommodityScope, commodity_pages
 from api.extraction import (
+    CHARGE_TYPES,
     DEFAULT_PDF_PARSER,
     PROMPT_VERSION,
+    ChargePass,
     ExtractionPayload,
     PdfParser,
     build_prompt,
@@ -231,44 +233,49 @@ class Workbench:
                     await self.update_scan(
                         scan_id, page_start=start + 1, page_end=end + 1
                     )
-                    try:
-                        scope = (
-                            {
-                                "commodity": commodity,
-                                "commodity_confirmed": all(
-                                    page in trusted_pages
-                                    for page in range(start + 1, end + 2)
-                                ),
-                            }
-                            if commodity != "all"
-                            else {}
-                        )
-                        fragments.extend(
-                            await self.extract(
-                                section_pages,
-                                start,
-                                end,
-                                model=model,
-                                code=section["code"]
-                                if section["kind"] == "schedule"
-                                else None,
-                                **scope,
+                    scope = (
+                        {
+                            "commodity": commodity,
+                            "commodity_confirmed": all(
+                                page in trusted_pages
+                                for page in range(start + 1, end + 2)
+                            ),
+                        }
+                        if commodity != "all"
+                        else {}
+                    )
+                    for charge_pass in CHARGE_TYPES:
+                        try:
+                            fragments.extend(
+                                await self.extract(
+                                    section_pages,
+                                    start,
+                                    end,
+                                    model=model,
+                                    code=section["code"]
+                                    if section["kind"] == "schedule"
+                                    else None,
+                                    charge_pass=charge_pass,
+                                    **scope,
+                                )
                             )
-                        )
-                    except (httpx.HTTPError, ValueError, KeyError):
-                        log.exception(
-                            "Extraction failed for scan %s, pages %d–%d, schedule %s",
-                            scan_id,
-                            start + 1,
-                            end + 1,
-                            section.get("code"),
-                        )
-                        errors.append(
-                            f"Ollama could not extract schedule {section['code']} on page {start + 1}."
-                            if section.get("split_by_schedule")
-                            else f"Ollama could not extract pages {start + 1}–{end + 1}."
-                        )
-                        failures += 1
+                        except (httpx.HTTPError, ValueError, KeyError):
+                            log.exception(
+                                "%s extraction failed for scan %s, pages %d–%d, schedule %s",
+                                charge_pass,
+                                scan_id,
+                                start + 1,
+                                end + 1,
+                                section.get("code"),
+                            )
+                            location = (
+                                f"schedule {section['code']} on page {start + 1}"
+                                if section.get("split_by_schedule")
+                                else f"pages {start + 1}–{end + 1}"
+                            )
+                            label = "Base-rate" if charge_pass == "base" else "Add-on"
+                            errors.append(f"{label} extraction failed for {location}.")
+                            failures += 1
                     completed += 1
                     await self.update_scan(scan_id, completed=completed)
                 if section["kind"] == "non_schedule":
@@ -358,13 +365,19 @@ class Workbench:
         model=MODEL,
         commodity: Commodity | None = None,
         commodity_confirmed=False,
+        charge_pass: ChargePass | None = None,
     ):
         excerpt = collapse_ws(
             "\n".join(
                 f"--- PAGE {i + 1} ---\n{pages[i]}" for i in range(start, end + 1)
             )
         )
-        prompt = build_prompt(excerpt, commodity=commodity)
+        prompt = build_prompt(excerpt, commodity=commodity, charge_pass=charge_pass)
+        schema = ExtractionPayload.model_json_schema()
+        if charge_pass:
+            schema["$defs"]["Charge"]["properties"]["type"]["enum"] = list(
+                CHARGE_TYPES[charge_pass]
+            )
         if commodity_confirmed and commodity:
             prompt = (
                 f"The document map confirms commodity {commodity!r} for this excerpt.\n"
@@ -383,7 +396,7 @@ class Workbench:
             json={
                 "model": model,
                 "prompt": prompt,
-                "format": ExtractionPayload.model_json_schema(),
+                "format": schema,
                 "stream": False,
                 "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 2400},
             },
@@ -394,6 +407,12 @@ class Workbench:
         if body.get("done_reason") == "length":
             raise ValueError("Model output reached the token limit")
         payload = ExtractionPayload.model_validate_json(body["response"])
+        if charge_pass and any(
+            charge.type not in CHARGE_TYPES[charge_pass]
+            for schedule in payload.schedules
+            for charge in schedule.charges
+        ):
+            raise ValueError(f"Model returned a charge outside the {charge_pass} pass.")
         if commodity:
             selected = []
             for item in payload.schedules:

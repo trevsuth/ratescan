@@ -28,6 +28,23 @@ PHASE_PRICE = re.compile(
     re.IGNORECASE,
 )
 MAIN_CHARGE = re.compile(r"\bbasic service charge per day\b", re.IGNORECASE)
+PHASE_TERM = r"\b(single|three|[13])\s*[-–‑]?\s*phase\b"
+SERVICE_PHASE_MENTION = re.compile(PHASE_TERM, re.IGNORECASE)
+SERVICE_PHASE_ALTERNATIVES = re.compile(
+    r"\b(?:single|three|[13])\s*(?:and|or|/)\s*(?:single|three|[13])"
+    r"\s*[-–‑]?\s*phase\b",
+    re.IGNORECASE,
+)
+SERVICE_PHASE_STATEMENT = re.compile(
+    r"(?:^[ \t]*|[.!?]\s+)(?P<quote>"
+    r"(?:available\s+(?:in|at|as)\s+|"
+    r"(?:(?:residential|commercial|electric|electrical)\s+)?"
+    r"service\s+(?:shall|will)\s+be\s+(?:supplied|provided)\s+"
+    r"(?:in|at|as)\s+(?:a nominal voltage of\s+[\d/.,\s]+(?:volts?|v)\s*,\s*)?)"
+    + PHASE_TERM
+    + ")",
+    re.IGNORECASE | re.MULTILINE,
+)
 CHAR_BUDGET = 12500
 NUMBERED_HEADING = re.compile(
     r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?(\d{2,5}),[ \t]+"
@@ -255,6 +272,26 @@ def phase_prices(pages, start, end):
             yield index + 1, phase, float(match[1].replace(",", "")), match[0]
 
 
+def stated_service_phase(pages, start, end):
+    """Find a cited service statement only when the range supports one phase."""
+    mentions, support = set(), None
+    for index in range(start, end + 1):
+        page = pages[index]
+        if SERVICE_PHASE_ALTERNATIVES.search(page):
+            return None
+        mentions.update(
+            1 if name.casefold() in {"single", "1"} else 3
+            for name in SERVICE_PHASE_MENTION.findall(page)
+        )
+        if support is None and (match := SERVICE_PHASE_STATEMENT.search(page)):
+            support = (
+                1 if match[2].casefold() in {"single", "1"} else 3,
+                index + 1,
+                match["quote"],
+            )
+    return support if support and mentions == {support[0]} else None
+
+
 def preserve_phase_charges(schedule, pages, start, end):
     prices = list(phase_prices(pages, start, end))
     if not prices:
@@ -308,8 +345,27 @@ def validate_schedule(data, pages, start, end, *, reconcile_rows=True):
             issues.append(f"{cite.field}: quote not found on PDF page {cite.page}.")
     periods = {period.name.casefold(): period for period in schedule.periods}
     seasonal_months = printed_season_months(pages, start, end)
+    seen = {}
     for index, charge in enumerate(schedule.charges):
         path = f"charges[{index}].value"
+        kind, value, unit, phase, names_key, tiers = charge_key(charge)
+        slot = (
+            kind,
+            unit,
+            phase or schedule.service_phase,
+            names_key,
+            normalized(charge.notes or ""),
+        )
+        price = (value, tiers)
+        if slot in seen:
+            if seen[slot] == price:
+                issues.append(f"{path}: duplicate charge with the same applicability.")
+            else:
+                issues.append(
+                    f"{path}: conflicting charges share type, unit, and applicability."
+                )
+        else:
+            seen[slot] = price
         if any(
             isinstance(tier, dict) and tier.get("limit") == "open_ended"
             for tier in (charge.tiers or [])[:-1]
@@ -557,12 +613,21 @@ def append_fragment(schedule, fragment):
 def assemble_schedules(fragments, section, pages):
     expected = code_key(section["code"]) if section["kind"] == "schedule" else ""
     assembled = {}
-    for fragment_data in fragments:
-        fragment = Schedule.model_validate(fragment_data)
+    fragments = [Schedule.model_validate(data) for data in fragments]
+    codes_by_name = {}
+    for fragment in fragments:
+        if fragment.schedule_code:
+            codes_by_name.setdefault(code_key(fragment.schedule_name), set()).add(
+                code_key(fragment.schedule_code)
+            )
+    for fragment in fragments:
         key = code_key(fragment.schedule_code)
+        name = code_key(fragment.schedule_name)
         if expected and (not key or key == expected):
             key = expected
-        key = key or code_key(fragment.schedule_name)
+        elif not key and len(codes_by_name.get(name, ())) == 1:
+            key = next(iter(codes_by_name[name]))
+        key = key or name
         if key not in assembled:
             assembled[key] = fragment
         else:
@@ -576,6 +641,18 @@ def assemble_schedules(fragments, section, pages):
                 Citation(field="schedule_code", page=start + 1, snippet=section["code"])
             )
         preserve_phase_charges(primary, pages, start, end)
+        if primary.service_phase is None and (
+            evidence := stated_service_phase(pages, start, end)
+        ):
+            phase, page, quote = evidence
+            if all(
+                charge.applicability.phase in {None, phase}
+                for charge in primary.charges
+            ):
+                primary.service_phase = phase
+                primary.citations.append(
+                    Citation(field="service_phase", page=page, snippet=quote)
+                )
         preserve_base_peak_periods(primary, pages, start, end)
     return [item.model_dump() for item in assembled.values()]
 
@@ -591,6 +668,14 @@ def source_row_issues(schedule, pages, start, end):
     preserve_phase_charges(expected, pages, start, end)
     preserve_base_peak_periods(expected, pages, start, end)
     issues = []
+    if (
+        schedule.service_phase is not None
+        and (evidence := stated_service_phase(pages, start, end))
+        and schedule.service_phase != evidence[0]
+    ):
+        issues.append(
+            f"service_phase: the service statement specifies {evidence[0]}-phase service."
+        )
     for source in expected.charges:
         condition = source.applicability
         found = any(

@@ -136,6 +136,18 @@ class GoldenRecordTests(TestCase):
             match_reference(reference, [actual])["components"]["periods"]["matched"], 0
         )
 
+    def test_percent_unit_alias_preserves_the_printed_magnitude(self):
+        schedule = deepcopy(self.schedule)
+        schedule["charges"] = [
+            {"type": "city_dividend", "value": 5, "unit": "percent of total bill"}
+        ]
+        reference = GoldenRecord.model_validate({"schedules": [schedule]})
+        actual = deepcopy(schedule)
+        actual["charges"][0]["unit"] = "% of the total bill"
+        self.assertEqual(match_reference(reference, [actual])["charges_matched"], 1)
+        actual["charges"][0]["value"] = 0.05
+        self.assertEqual(match_reference(reference, [actual])["charges_matched"], 0)
+
     def test_rejects_duplicate_schedule_codes_and_undefined_periods(self):
         with self.assertRaisesRegex(ValidationError, "unique codes"):
             GoldenRecord.model_validate({"schedules": [self.schedule, self.schedule]})
